@@ -38,21 +38,156 @@ type PortageSyncTask struct {
 	Manager   *installer.ArtifactsManager
 }
 
-func parseRdepend(rdepend string, a *artifact.PackageArtifact,
+// Check if the use flag condition of the dependency is enabled.
+func isUseEnabled(d *reposcan.GentooDependency, use []string) bool {
+	enabled := false
+	for _, u := range use {
+		if u == d.Use {
+			enabled = true
+			break
+		}
+	}
+
+	if d.UseCondition == gentoo.PkgCondNot {
+		return !enabled
+	}
+	return enabled
+}
+
+// Check if the atom is satisfied by an installed package.
+func isAtomInstalled(dep *gentoo.GentooPackage, task *PortageSyncTask) bool {
+	key := fmt.Sprintf("%s/%s", dep.Category, dep.Name)
+	installed, ok := task.Packages[key]
+	if !ok {
+		return false
+	}
+
+	if dep.Condition == gentoo.PkgCondNot ||
+		dep.Condition == gentoo.PkgCondNotLess ||
+		dep.Condition == gentoo.PkgCondNotGreater {
+		// POST: blocker. It's enough that the package is installed.
+		return true
+	}
+
+	// The parser sets the slot 0 also when the slot is not defined.
+	d := *dep
+	if d.Slot == "0" {
+		d.Slot = ""
+	}
+
+	for _, p := range installed {
+		i := *p.GentooPackage
+		i.Slot = strings.Split(i.Slot, "/")[0]
+
+		admit, err := d.Admit(&i)
+		if err == nil && admit {
+			return true
+		}
+	}
+
+	return false
+}
+
+// Check if the dependency is satisfied by the installed packages.
+func isDepInstalled(d *reposcan.GentooDependency, use []string,
+	task *PortageSyncTask) bool {
+
+	if d.Dep != nil {
+		installed := isAtomInstalled(d.Dep, task)
+		if d.Dep.Condition == gentoo.PkgCondNot ||
+			d.Dep.Condition == gentoo.PkgCondNotLess ||
+			d.Dep.Condition == gentoo.PkgCondNotGreater {
+			return !installed
+		}
+		return installed
+	}
+
+	if d.Use != "" && !isUseEnabled(d, use) {
+		// POST: the dependencies of the use flag are not needed.
+		return true
+	}
+
+	alternatives := 0
+	for _, sd := range d.SubDeps {
+		if d.DepInOr && sd.Use != "" && !isUseEnabled(sd, use) {
+			// The alternatives with use flag disabled are ignored.
+			continue
+		}
+		alternatives++
+
+		installed := isDepInstalled(sd, use, task)
+		if d.DepInOr && installed {
+			return true
+		} else if !d.DepInOr && !installed {
+			return false
+		}
+	}
+
+	// An || without alternatives is satisfied.
+	return !d.DepInOr || alternatives == 0
+}
+
+// Retrieve the atoms of the dependencies tree using the use flags
+// of the installed package. For every || is used the first alternative
+// satisfied by the installed packages.
+func getRdependAtoms(deps []*reposcan.GentooDependency, use []string,
+	task *PortageSyncTask) []*reposcan.GentooDependency {
+	ans := []*reposcan.GentooDependency{}
+
+	for _, d := range deps {
+		switch {
+		case d.Dep != nil:
+			ans = append(ans, d)
+
+		case d.Use != "":
+			if isUseEnabled(d, use) {
+				ans = append(ans, getRdependAtoms(d.SubDeps, use, task)...)
+			}
+
+		case d.DepInOr:
+			found := false
+			for _, sd := range d.SubDeps {
+				if sd.Use != "" && !isUseEnabled(sd, use) {
+					// The alternatives with use flag disabled are ignored.
+					continue
+				}
+
+				if isDepInstalled(sd, use, task) {
+					ans = append(ans,
+						getRdependAtoms([]*reposcan.GentooDependency{sd}, use, task)...)
+					found = true
+					break
+				}
+			}
+
+			if !found {
+				Debug(fmt.Sprintf("No alternatives installed for %s. Ignoring it.", d))
+			}
+
+		default:
+			// POST: all-of group
+			ans = append(ans, getRdependAtoms(d.SubDeps, use, task)...)
+		}
+	}
+
+	return ans
+}
+
+func parseRdepend(p *gentoo.PortageMetaData, a *artifact.PackageArtifact,
 	task *PortageSyncTask) error {
 
-	if rdepend == "" {
+	if p.RDEPEND == "" {
 		// Nothing to do
 		return nil
 	}
 
-	deps, err := reposcan.ParseDependenciesMultiline(rdepend)
+	deps, err := reposcan.ParseDependencies(p.RDEPEND)
 	if err != nil {
 		return err
 	}
 
 	// For every dep I check if is present on local db.
-	for _, d := range deps.Dependencies {
+	for _, d := range getRdependAtoms(deps.Dependencies, p.Use, task) {
 		// Check if the dependencies exists
 
 		category := specs.SanitizeCategory(d.Dep.Category, d.Dep.Slot)
@@ -274,7 +409,7 @@ func populateArtifact(p *gentoo.PortageMetaData, a *artifact.PackageArtifact,
 	a.Runtime.Labels["emerge.packages"] = p.GetPackageNameWithSlot()
 	a.Runtime.Labels["kit"] = p.Repository
 
-	return parseRdepend(p.RDEPEND, a, task)
+	return parseRdepend(p, a, task)
 }
 
 func syncPackage(p *gentoo.PortageMetaData, task *PortageSyncTask,
