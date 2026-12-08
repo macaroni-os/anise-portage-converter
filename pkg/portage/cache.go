@@ -18,6 +18,7 @@ import (
 
 const (
 	Worldfile = "/var/lib/portage/world"
+	PkgDbDir  = "/var/db/pkg"
 )
 
 func CleanEdbCache(path string) error {
@@ -92,6 +93,62 @@ func GetWorldPackages(worldfile string) ([]string, error) {
 		// Exclude last split that returns an empty string
 		if p != "" {
 			ans = append(ans, p)
+		}
+	}
+
+	return ans, nil
+}
+
+// Retrieve the list of the installed packages (cat/name[:slot])
+// from the Portage database. The slot is added only when != 0.
+func GetInstalledPackages(dbDir string) ([]string, error) {
+	ans := []string{}
+
+	if dbDir == "" {
+		dbDir = PkgDbDir
+	}
+
+	categories, err := os.ReadDir(dbDir)
+	if err != nil {
+		return ans, fmt.Errorf(
+			"Error on read directory %s: %s", dbDir, err.Error())
+	}
+
+	for _, cat := range categories {
+		if !cat.IsDir() {
+			continue
+		}
+
+		pkgs, err := os.ReadDir(filepath.Join(dbDir, cat.Name()))
+		if err != nil {
+			return ans, err
+		}
+
+		for _, p := range pkgs {
+			// Skip the temporary directories of Portage (-MERGING-*)
+			if !p.IsDir() || strings.HasPrefix(p.Name(), "-") {
+				continue
+			}
+
+			gp, err := gentoo.ParsePackageStr(cat.Name() + "/" + p.Name())
+			if err != nil {
+				Warning(fmt.Sprintf("Package %s/%s ignored: %s",
+					cat.Name(), p.Name(), err.Error()))
+				continue
+			}
+
+			slot, err := os.ReadFile(filepath.Join(dbDir, cat.Name(), p.Name(), "SLOT"))
+			if err != nil {
+				return ans, err
+			}
+
+			// Ignore sub-slot
+			gp.Slot = strings.Split(strings.TrimSpace(string(slot)), "/")[0]
+			if gp.Slot == "" {
+				gp.Slot = "0"
+			}
+
+			ans = append(ans, gp.GetPackageNameWithSlot())
 		}
 	}
 

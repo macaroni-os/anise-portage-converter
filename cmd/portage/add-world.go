@@ -35,24 +35,44 @@ $> anise-portage-converter portage aw cat/foo::core-kit
 Add a package with slot and repository:
 $> anise-portage-converter portage aw cat/foo:2::core-kit
 
+Add all the packages installed (available in /var/db/pkg):
+$> anise-portage-converter portage aw --all
+
 NOTE: The command automatically avoid to add duplicate.`,
 		PreRun: func(cmd *cobra.Command, args []string) {
-			if len(args) == 0 {
+			all, _ := cmd.Flags().GetBool("all")
+			if len(args) == 0 && !all {
 				fmt.Println("At least one package is needed.")
 				os.Exit(1)
 			}
 		},
 		Run: func(cmd *cobra.Command, args []string) {
 			debug, _ := cmd.Flags().GetBool("debug")
+			all, _ := cmd.Flags().GetBool("all")
 
 			if debug {
 				AniseCfg.GetGeneral().Debug = debug
 			}
 
-			// Read the existing world file.
-			packages, err := portage.GetWorldPackages("")
-			if err != nil {
-				Fatal(err)
+			packages := []string{}
+			var err error
+
+			// Read the existing world file. With --all the world file
+			// could be not present.
+			_, err = os.Stat(portage.Worldfile)
+			if err == nil || !all {
+				packages, err = portage.GetWorldPackages("")
+				if err != nil {
+					Fatal(err)
+				}
+			}
+
+			if all {
+				installed, err := portage.GetInstalledPackages("")
+				if err != nil {
+					Fatal(err)
+				}
+				args = append(args, installed...)
 			}
 
 			packages, err = portage.CleanupWorldPackages(
@@ -70,6 +90,8 @@ NOTE: The command automatically avoid to add duplicate.`,
 			Info(":panda: All done!")
 		},
 	}
+
+	cmd.Flags().Bool("all", false, "Add all the installed packages (/var/db/pkg).")
 
 	return cmd
 }
