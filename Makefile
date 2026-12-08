@@ -19,12 +19,13 @@ install: build
 deps:
 	go env
 	# Installing dependencies...
+	GO111MODULE=on go install -mod=mod golang.org/x/lint/golint
 	GO111MODULE=on go install -mod=mod github.com/onsi/ginkgo/v2/ginkgo
-	go get github.com/onsi/gomega/...
 	ginkgo version
 
 .PHONY: test
 test: deps
+	GO111MODULE=off go get github.com/onsi/ginkgo/v2/ginkgo
 	ginkgo -r -race -flake-attempts 3 ./...
 
 .PHONY: coverage
