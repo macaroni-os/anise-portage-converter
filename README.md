@@ -1,42 +1,33 @@
 # anise-portage-converter
 
-Portage/Overlay converter for Luet specs.
+Portage/Overlay converter for Anise specs.
 Old name `luet-portage-converter`.
 
 ```
 $> anise-portage-converter --help
-Copyright (c) 2020-2024 - Daniele Rondina
+Copyright © 2021-2026 Macaroni OS Linux
 
-Portage/Overlay converter for Anise specs.
+Portage/Overlay bridge for Macaroni OS Sambuca stack.
 
 Usage:
   anise-portage-converter [command]
 
 Available Commands:
-  completion       Generate the autocompletion script for the specified shell
-  generate         Generate luet specs.
-  help             Help about any command
-  portage          Execute operations related to Portage.
-  reposcan-resolve Resolve a package from reposcan tree.
-  sync             Sync portage tree to anise database.
+  completion        Generate the autocompletion script for the specified shell
+  generate          Generate anise specs.
+  help              Help about any command
+  portage           Execute operations related to Portage.
+  reposcan-generate Generate the reposcan JSON file of a specific kit.
+  reposcan-metadata Parse an ebuild and get metadata in reposcan mode.
+  reposcan-resolve  Resolve a package from reposcan tree.
+  sync              Sync portage tree to anise database.
 
 Flags:
-      --backend string                 Select backend resolver: qdepends|reposcan. (default "reposcan")
-  -d, --debug                          Enable debug verbosity.
-      --disable-stage2                 Disable stage2 phase.
-      --disable-stage3                 Disable stage3 phase.
-      --disable-use-flag stringArray   Append additional use flags to disable.
-      --enable-stage4                  Enable experimental stage4 phase.
-  -h, --help                           help for anise-portage-converter
-      --ignore-missing-deps            Ignore missing deps on resolver.
-      --reposcan-files stringArray     Append additional reposcan files. Only for reposcan backend.
-      --rules string                   Rules file.
-  -t, --tree stringArray               Path of the tree to use.
-  -v, --version                        version for anise-portage-converter
+  -d, --debug[=true|false]     Enable debug verbosity.
+  -h, --help[=true|false]      help for anise-portage-converter
+  -v, --version[=true|false]   version for anise-portage-converter
 
 Use "anise-portage-converter [command] --help" for more information about a command.
-
-
 ```
 
 
@@ -90,11 +81,189 @@ reposcan_contraints:
 
 reposcan_disabled_use_flags:
   - test
+
+# Define layers packages to use as provides of singles packages in build phase.
+build_layers:
+  - layer:
+      name: build-core
+      category: layer
+    packages:
+      - dev-lang/python:3.12
+      - sys-devel/gcc
 ```
+
+### Build layers
+
+With `build_layers` the build dependencies listed in the `packages` of a layer
+are replaced by the layer package. The packages are defined as `category/name`
+or `category/name:slot` when the slot is different from `0` (the sub-slot is
+ignored).
+
+If a package without build dependencies is listed in a layer, the layer is
+added as the build requirement of the package.
 
 ## Create anise specs
 
 ```
-$> anise-portage-converter -- -t ./anise-packages-tree/ --to ./anise-packages-tree/ --rules config.yaml  --ignore-missing-deps
+$> anise-portage-converter generate -t ./anise-packages-tree/ --to ./anise-packages-tree/ --rules config.yaml --ignore-missing-deps
+```
+
+The generation is processed in stages:
+
+  * `stage1`: generate the `definition.yaml` and the `build.yaml` of the packages.
+  * `stage2`: apply replacements and mutations. Disable it with `--disable-stage2`.
+  * `stage3`: reload the trees and drop the redundant dependencies and the
+    conflicts not available in the trees. Disable it with `--disable-stage3`.
+  * `stage4`: (experimental) serialize the build dependencies to have sequential
+    builds with one dependency for package. The build plan of every package is
+    resolved with the anise solver and every package of the target tree
+    (`--to`) requires only the previous package of the plan. The packages
+    outside the target tree are not changed and they are placed at the begin
+    of the chain. The `copy` entries and the collections are not supported.
+    Enable it with `--enable-stage4`.
+
+Generate only a subset of the packages defined in the rules file:
 
 ```
+$> anise-portage-converter generate -t ./tree --to ./tree --rules config.yaml -p sys-devel/gcc -p app-emulation/lxd
+```
+
+## Reposcan
+
+Resolve a package from the reposcan tree and show the solution:
+
+```
+$> anise-portage-converter reposcan-resolve --rules config.yaml -p app-emulation/lxd --json
+```
+
+Generate the reposcan JSON file of a kit:
+
+```
+$> anise-portage-converter reposcan-generate /var/git/meta-repo/kits/core-kit \
+     --kit core-kit --branch next --eclass-dir /var/git/meta-repo/kits/core-kit \
+     -o file -f core-kit.json
+```
+
+Parse an ebuild and get the metadata in reposcan mode:
+
+```
+$> anise-portage-converter reposcan-metadata /var/git/meta-repo/kits/core-kit/sys-apps/which/which-2.25.ebuild \
+     --eclass-dir /var/git/meta-repo/kits/core-kit -o yaml
+```
+
+## Sync
+
+Sync the packages installed by Portage (`/var/db/pkg`) to the anise database:
+
+```
+$> anise-portage-converter sync --dry-run
+$> anise-portage-converter sync --only-new
+$> anise-portage-converter sync --pkg sys-apps/which
+```
+
+The `RDEPEND` of the installed packages are converted to anise requires and
+conflicts. The `use? ( ... )` conditions are evaluated with the `USE` of the
+installed package and for every `|| ( ... )` is used the first alternative
+satisfied by the installed packages (version and slot are checked).
+
+## Portage
+
+The `portage` command (alias `p`) executes operations related to Portage.
+
+### Edb cache and world file
+
+```
+# Only cleanup edb cache
+$> anise-portage-converter portage cache --purge
+
+# Cleanup and rebuild edb cache
+$> anise-portage-converter portage cache --rebuild
+
+# Remove a package from the world file
+$> anise-portage-converter portage cache --pkg cat/foo
+
+# Show the packages of the world file
+$> anise-portage-converter portage show --world
+
+# Add packages to the world file (with optional slot and repository)
+$> anise-portage-converter portage add-world cat/foo cat/bar:2 cat/baz:2::core-kit
+
+# Add all the installed packages (/var/db/pkg) to the world file
+$> anise-portage-converter portage add-world --all
+```
+
+With `add-world --all` the packages are added as `category/name` or
+`category/name:slot` when the slot is different from `0`. The duplicates
+are automatically removed.
+
+NOTE: These commands need root permissions.
+
+### Pack
+
+The `portage pack` command copies the files and/or the Portage metadata
+(`/var/db/pkg`) of one or more installed packages to a directory. It's used
+inside the anise build specs to create a package from the Portage packages
+and it replaces the `luet-portage` extension.
+
+```
+# Copy the files of a package
+$> anise-portage-converter portage pack --dir /portage cat/foo
+
+# Copy files and metadata of a package with slot (when != 0)
+$> anise-portage-converter portage pack --dir /portage -m cat/foo:2
+
+# Copy only the metadata of a specific version
+$> anise-portage-converter portage pack --dir /portage -m -f=false =cat/foo-1.0
+```
+
+Without version is used the installed version. If there are multiple slots
+installed and the slot is not defined is used the slot `0`.
+
+The files are copied directly from the rootfs (`--rootfs`, default `/`) using
+the `CONTENTS` of the package and maintaining permissions, owner (when
+executed as root), mtime and symlinks. With `--ignore-errors` the errors on
+copy files are reported as warning: this is useful with multiple packages in
+the same directory (for example the `/lib` symlink of `sys-libs/glibc`).
+
+The `COUNTER` of the generated metadata is always reset to `0` or to the
+value defined with `--counter`.
+
+#### quickpkg
+
+With `--quickpkg` is used the old process of the `luet-portage` extension:
+the binary package is created with `quickpkg --include-config=y` in the
+directory defined with `--pkgdir` (default `/var/cache/portage/packages`),
+it's extracted and the generated tbz2 file is removed.
+
+```
+$> anise-portage-converter portage pack --dir /portage --quickpkg cat/foo
+```
+
+#### From scratch
+
+With `--from-scratch` is possible to generate the Portage metadata of a
+package built from scratch and not installed by Portage. The metadata are
+generated with the same structure of `/var/db/pkg` and so the anise package
+is integrated with Portage.
+
+The files of the package are read from:
+
+  * `--anise-metadata`: the anise extra metadata file
+    (`*.extra-metadata.json.zstd`) generated by `anise-build`. The `md5` of the
+    files is taken from the extra metadata.
+  * `--files-from`: a file with the list of files of the package (one for
+    line, the empty lines and the lines starting with `#` are ignored).
+
+The files must be available in the rootfs (`--rootfs`) to retrieve type,
+mtime and symlink target. The parent directories are added automatically.
+The version of the package is mandatory, the repository is `scm` if not
+defined.
+
+```
+$> anise-portage-converter portage pack --dir /portage --from-scratch \
+     --anise-metadata foo.extra-metadata.json.zstd --files-from files.txt \
+     =cat/foo-1.0:2
+```
+
+With `--from-scratch` the metadata are always generated and with
+`-f=false` the files are not copied.
