@@ -16,8 +16,8 @@ func newPortageCommand() *cobra.Command {
 		Aliases: []string{"p"},
 		Short:   "Execute operations related to Portage.",
 		Long: `
-Execute operations to purge edb cache (portage-cache) or to update
-Portage world file.
+Execute operations to purge edb cache (portage-cache), to update
+Portage world file or to pack files of the installed packages.
 `,
 	}
 
@@ -25,6 +25,7 @@ Portage world file.
 		cmd_portage.NewPortageCacheCommand(),
 		cmd_portage.NewPortageShowCommand(),
 		cmd_portage.NewPortageAddWorldCommand(),
+		cmd_portage.NewPortagePackCommand(),
 	)
 
 	return cmd
