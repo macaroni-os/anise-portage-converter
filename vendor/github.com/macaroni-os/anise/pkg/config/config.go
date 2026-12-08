@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	AniseVersion     = "0.44.0"
+	AniseVersion     = "0.47.2"
 	AniseEnvPrefix   = "ANISE"
 	AniseForkVersion = ""
 )

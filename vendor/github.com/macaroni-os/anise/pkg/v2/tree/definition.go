@@ -8,11 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 
 	pkg "github.com/macaroni-os/anise/pkg/package"
 	spectooling "github.com/macaroni-os/anise/pkg/spectooling"
-
-	"gopkg.in/yaml.v3"
 )
 
 func ReadDefinitionFile(defFile string) (*pkg.DefaultPackage, error) {
@@ -33,23 +32,35 @@ func ReadDefinitionFile(defFile string) (*pkg.DefaultPackage, error) {
 	return ans, nil
 }
 
-func ReadDefinitionFileAsMap(defFile string) (*map[string]interface{}, error) {
-	data, err := os.ReadFile(defFile)
+func ReadDefinitionFromCollection(cFile string, atom *pkg.DefaultPackage) (*pkg.DefaultPackage, error) {
+
+	if filepath.Base(cFile) == "definition.yaml" {
+		return nil, fmt.Errorf(
+			"trying to read collection file but definition.yaml available for package %s",
+			atom.PackageName())
+	}
+
+	// Read data an
+	data, err := os.ReadFile(cFile)
 	if err != nil {
 		return nil, fmt.Errorf(
 			"Error on read file %s: %s",
-			defFile, err.Error())
+			cFile, err.Error())
 	}
 
-	ans := make(map[string]interface{}, 0)
-	err = yaml.Unmarshal(data, &ans)
+	coll, err := NewCollection(&data)
 	if err != nil {
 		return nil, fmt.Errorf(
-			"Error on unmarshal data of file %s: %s",
-			defFile, err.Error())
+			"error on parse collection data: %s", err.Error())
 	}
 
-	return &ans, nil
+	for idx := range coll.Packages {
+		if coll.Packages[idx].Matches(atom) {
+			return &coll.Packages[idx], nil
+		}
+	}
+
+	return nil, fmt.Errorf("Package %s not found on collection", atom.HumanReadableString())
 }
 
 func WriteDefinitionFile(p pkg.Package, definitionFilePath string) error {

@@ -30,6 +30,7 @@ type CheckOpts struct {
 	Verbose     bool
 	WithSubsets bool
 	IgnoreRules []string
+	ForceFetch  bool
 }
 
 type CheckResult struct {
@@ -169,7 +170,7 @@ func (m *ArtifactsManager) integrityCheckPackages(opts *CheckOpts,
 		}
 
 		err := m.DownloadPackageExtraMetadata(
-			artefacts2Check[idx], wr, false,
+			artefacts2Check[idx], wr, opts.ForceFetch,
 		)
 		if err != nil {
 			if strings.Contains(err.Error(), "404") {
@@ -231,7 +232,8 @@ func (m *ArtifactsManager) checkPackageFiles(
 	}
 
 	if p.Metadata == nil || p.Metadata.Files == nil {
-		return nil, fmt.Errorf("artifact %s without metadata")
+		return nil, fmt.Errorf("artifact %s without metadata",
+			p.Runtime.HumanReadableString())
 	}
 
 	if len(p.Metadata.Files) == 0 {
@@ -266,7 +268,7 @@ func (m *ArtifactsManager) checkPackageFiles(
 		}
 
 		// Skip file not selected by subsets
-		tocheck := analyzer.IsSelected(fIdentity.Name)
+		tocheck := analyzer.IsSelected(filepath.Join("/", fIdentity.Name))
 		if !tocheck {
 			ans.SkippedFiles++
 			continue
@@ -402,7 +404,7 @@ func (m *ArtifactsManager) PackageLoadExtraMetadata(
 
 	file, err := os.Open(repoExtrametaFile)
 	if err != nil {
-		return fmt.Errorf("cannot open " + repoExtrametaFile)
+		return fmt.Errorf("cannot open %s", repoExtrametaFile)
 	}
 	defer file.Close()
 
