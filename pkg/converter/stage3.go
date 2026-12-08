@@ -6,7 +6,6 @@ package converter
 
 import (
 	"fmt"
-	"io/ioutil"
 	"path/filepath"
 
 	"github.com/macaroni-os/anise-portage-converter/pkg/specs"
@@ -24,15 +23,12 @@ func (pc *PortageConverter) Stage3() error {
 		return nil
 	}
 
-	err := pc.PurgeTreeIndexes()
+	err := pc.reloadTrees()
 	if err != nil {
 		return err
 	}
 
-	err = pc.LoadTrees(pc.TreePaths)
-	if err != nil {
-		return err
-	}
+	solver := pc.newBuildSolver()
 
 	for _, pkg := range pc.Solutions {
 
@@ -41,14 +37,6 @@ func (pc *PortageConverter) Stage3() error {
 		}
 
 		pack := pkg.ToPack(true)
-		updateBuildDeps := false
-		updateRuntimeDeps := false
-		runtimeDepsRemoved := 0
-		runtimeConflictsRemoved := 0
-		buildtimeDepsRemoved := 0
-		buildtimeConflictsRemoved := 0
-		resolvedRuntimeDeps := []*anise_pkg.DefaultPackage{}
-		resolvedBuildtimeDeps := []*anise_pkg.DefaultPackage{}
 		resolvedRuntimeConflicts := []*anise_pkg.DefaultPackage{}
 		resolvedBuildConflicts := []*anise_pkg.DefaultPackage{}
 
@@ -57,133 +45,54 @@ func (pc *PortageConverter) Stage3() error {
 			pack.GetCategory(), pack.GetName(), pack.GetVersion())),
 			"Checking buildtime dependencies...")
 
-		anisePkg := &anise_pkg.DefaultPackage{
-			Name:     pack.GetName(),
-			Category: pack.GetCategory(),
-			Version:  pack.GetVersion(),
-		}
-		pReciper, err := pc.FindBuildtimePackage(anisePkg)
+		tree := anise_tree.NewTreeIdx(pkg.PackageDir, false)
+		version := &anise_tree.TreeIdxPkg{Version: pack.Version, Path: "definition.yaml"}
+		build, _, err := solver.LoadCompilationSpec(tree, version, pack)
 		if err != nil {
 			return err
+		}
+		pReciper := build.DefaultPackage
+		if !pReciper.Matches(pack) {
+			return fmt.Errorf("expected package %s in %s, found %s",
+				pack.HumanReadableString(), pkg.PackageDir, pReciper.HumanReadableString())
 		}
 
 		// Ensure to use use flags from the tree. Could be mutated.
 		pkg.Package.UseFlags = pReciper.GetUses()
 
 		// Drop conflicts not present on tree
-		conflicts := pReciper.GetConflicts()
-		if len(conflicts) > 0 {
-
-			for _, dep := range conflicts {
-				pp, _ := pc.FindBuildtimePackages(
-					&anise_pkg.DefaultPackage{
-						Name:     dep.GetName(),
-						Category: dep.GetCategory(),
-						Version:  dep.GetVersion(),
-					},
-				)
-
-				if pp == nil || len(pp) == 0 {
-					pp, _ := pc.FindRuntimePackages(
-						&anise_pkg.DefaultPackage{
-							Name:     dep.GetName(),
-							Category: dep.GetCategory(),
-							Version:  dep.GetVersion(),
-						},
-					)
-					if pp == nil || len(pp) == 0 {
-						InfoC(fmt.Sprintf("[%s/%s-%s] Dropping buildtime conflict %s/%s not available in tree.",
-							pack.GetCategory(), pack.GetName(), pack.GetVersion(),
-							dep.GetCategory(), dep.GetName(),
-						))
-						buildtimeConflictsRemoved++
-					} else {
-						resolvedBuildConflicts = append(resolvedBuildConflicts, dep)
-					}
-				}
+		buildConflicts := pReciper.GetConflicts()
+		for _, dep := range buildConflicts {
+			pp, _ := pc.FindBuildtimePackages(dep)
+			if len(pp) == 0 {
+				pp, _ = pc.FindRuntimePackages(dep)
 			}
 
-			if len(resolvedBuildConflicts) != len(conflicts) {
-				updateBuildDeps = true
+			if len(pp) == 0 {
+				InfoC(fmt.Sprintf("[%s/%s-%s] Dropping buildtime conflict %s/%s not available in tree.",
+					pack.GetCategory(), pack.GetName(), pack.GetVersion(),
+					dep.GetCategory(), dep.GetName(),
+				))
+			} else {
+				resolvedBuildConflicts = append(resolvedBuildConflicts, dep)
 			}
-
-		} // end len(conflicts)
-
-		deps := pReciper.GetRequires()
-		if len(deps) > 1 {
-
-			for idx, dep := range deps {
-				alreadyInjected := false
-
-				for idx2, d2 := range deps {
-					if idx2 == idx {
-						continue
-					}
-
-					d2pkgs, err := pc.FindBuildtimePackages(
-						&anise_pkg.DefaultPackage{
-							Name:     d2.GetName(),
-							Category: d2.GetCategory(),
-							Version:  ">=0",
-						},
-					)
-					if err != nil {
-						return err
-					}
-
-					if len(d2pkgs) > 0 {
-
-						for _, d3 := range d2pkgs[0].GetRequires() {
-							if d3.GetName() == dep.GetName() && d3.GetCategory() == dep.GetCategory() {
-								alreadyInjected = true
-
-								DebugC(fmt.Sprintf("[%s/%s-%s] Dropping buildtime dep %s/%s available in %s/%s",
-									pack.GetCategory(), pack.GetName(), pack.GetVersion(),
-									dep.GetCategory(), dep.GetName(),
-									d2.GetCategory(), d2.GetName(),
-								))
-								buildtimeDepsRemoved++
-								goto next_dep
-							}
-						}
-					} else {
-						Warning(fmt.Sprintf(
-							"[%s/%s-%s] No dependencies find for dep %s/%s - %s/%s",
-							pack.GetCategory(), pack.GetName(), pack.GetVersion(),
-							dep.GetCategory(), dep.GetName(),
-							d2.GetCategory(), d2.GetName()))
-					}
-
-				}
-
-			next_dep:
-
-				if !alreadyInjected {
-					resolvedBuildtimeDeps = append(resolvedBuildtimeDeps, dep)
-				}
-
-			} // end for idx, dep
-
-			if len(resolvedBuildtimeDeps) != len(deps) {
-				updateBuildDeps = true
-			}
-
-		} else {
-
-			DebugC(fmt.Sprintf("[%s/%s-%s] Only one buildtime dep present. Nothing to do.",
-				pack.GetCategory(), pack.GetName(), pack.GetVersion()))
-
-			resolvedBuildtimeDeps = deps
 		}
 
+		buildDeps := pReciper.GetRequires()
+		resolvedBuildtimeDeps := pruneRequirements(pReciper, pc.FindBuildtimePackages)
+		buildtimeDepsRemoved := len(buildDeps) - len(resolvedBuildtimeDeps)
+		buildtimeConflictsRemoved := len(buildConflicts) - len(resolvedBuildConflicts)
+		updateBuildDeps := buildtimeDepsRemoved > 0 || buildtimeConflictsRemoved > 0
+
 		// Check runtime requires
-		pReciper, err = pc.FindRuntimePackage(anisePkg)
+		defFile := filepath.Join(pkg.PackageDir, version.Path)
+		pReciper, err = anise_tree.ReadDefinitionFile(defFile)
 		if err != nil {
 			return err
 		}
 
 		// Drop conflicts not present on tree
-		conflicts = pReciper.GetConflicts()
+		conflicts := pReciper.GetConflicts()
 		if len(conflicts) > 0 {
 
 			// Check for artefact replacements
@@ -204,120 +113,31 @@ func (pc *PortageConverter) Stage3() error {
 					continue
 				}
 
-				pp, _ := pc.FindRuntimePackages(
-					&anise_pkg.DefaultPackage{
-						Name:     dep.GetName(),
-						Category: dep.GetCategory(),
-						Version:  dep.GetVersion(),
-					},
-				)
-				if pp == nil || len(pp) == 0 {
-
+				pp, _ := pc.FindRuntimePackages(dep)
+				if len(pp) == 0 {
 					InfoC(fmt.Sprintf("[%s/%s-%s] Dropping runtime conflict %s/%s not available in tree.",
 						pack.GetCategory(), pack.GetName(), pack.GetVersion(),
 						dep.GetCategory(), dep.GetName(),
 					))
-					runtimeConflictsRemoved++
 				} else {
 					resolvedRuntimeConflicts = append(resolvedRuntimeConflicts, dep)
 				}
 			}
-
-			if len(resolvedRuntimeConflicts) != len(conflicts) {
-				updateRuntimeDeps = true
-			}
-
 		}
 
-		deps = pReciper.GetRequires()
-		if len(deps) > 1 {
-
-			for idx, dep := range deps {
-				alreadyInjected := false
-
-				for idx2, d2 := range deps {
-					if idx2 == idx {
-						continue
-					}
-
-					d2pkgs, err := pc.FindRuntimePackages(
-						&anise_pkg.DefaultPackage{
-							Name:     d2.GetName(),
-							Category: d2.GetCategory(),
-							Version:  ">=0",
-						},
-					)
-					if err != nil {
-						return err
-					}
-
-					if len(d2pkgs) > 0 {
-
-						for _, d3 := range d2pkgs[0].GetRequires() {
-							if d3.GetName() == dep.GetName() && d3.GetCategory() == dep.GetCategory() {
-								alreadyInjected = true
-
-								DebugC(fmt.Sprintf("[%s/%s-%s] Dropping runtime dep %s/%s available in %s/%s",
-									pack.GetCategory(), pack.GetName(), pack.GetVersion(),
-									dep.GetCategory(), dep.GetName(),
-									d2.GetCategory(), d2.GetName(),
-								))
-								runtimeDepsRemoved++
-								goto next_rdep
-							}
-						}
-
-					} else {
-						Warning(fmt.Sprintf(
-							"[%s/%s-%s] No dependencies find for dep %s/%s - %s/%s",
-							pack.GetCategory(), pack.GetName(), pack.GetVersion(),
-							dep.GetCategory(), dep.GetName(),
-							d2.GetCategory(), d2.GetName()))
-					}
-				}
-
-			next_rdep:
-
-				if !alreadyInjected {
-					resolvedRuntimeDeps = append(resolvedRuntimeDeps, dep)
-				}
-
-			} // end for idx, dep
-
-			if len(resolvedRuntimeDeps) != len(deps) {
-				updateRuntimeDeps = true
-			}
-
-		} else {
-
-			DebugC(fmt.Sprintf("[%s/%s-%s] Only one runtime dep present. Nothing to do.",
-				pack.GetCategory(), pack.GetName(), pack.GetVersion()))
-
-			resolvedRuntimeDeps = deps
-
-		}
+		runtimeDeps := pReciper.GetRequires()
+		resolvedRuntimeDeps := pruneRequirements(pReciper, pc.FindRuntimePackages)
+		runtimeDepsRemoved := len(runtimeDeps) - len(resolvedRuntimeDeps)
+		runtimeConflictsRemoved := len(conflicts) - len(resolvedRuntimeConflicts)
+		updateRuntimeDeps := runtimeDepsRemoved > 0 || runtimeConflictsRemoved > 0
 
 		// Write definition
 		if updateRuntimeDeps {
 
-			defFile := filepath.Join(pkg.PackageDir, "definition.yaml")
-			// Convert solution to anise package
+			pReciper.Requires(resolvedRuntimeDeps)
+			pReciper.Conflicts(resolvedRuntimeConflicts)
 
-			// Read current definition file
-			dat, err := ioutil.ReadFile(defFile)
-			if err != nil {
-				return err
-			}
-			p, err := anise_pkg.DefaultPackageFromYaml(dat)
-			if err != nil {
-				return err
-			}
-			pack = &p
-			pack.Requires(resolvedRuntimeDeps)
-			pack.Conflicts(resolvedRuntimeConflicts)
-
-			// Write definition.yaml
-			err = anise_tree.WriteDefinitionFile(pack, defFile)
+			err = anise_tree.WriteDefinitionFile(pReciper, defFile)
 			if err != nil {
 				return err
 			}
@@ -327,14 +147,12 @@ func (pc *PortageConverter) Stage3() error {
 		if updateBuildDeps {
 
 			buildFile := filepath.Join(pkg.PackageDir, "build.yaml")
-			// Load Build template file
-			buildTmpl, err := NewAniseCompilationSpecSanitizedFromFile(pc.Specs.BuildTmplFile)
+			// Load the build definition for this version.
+			buildPack, err := NewAniseCompilationSpecSanitizedFromFile(buildFile)
 			if err != nil {
 				return err
 			}
 
-			// create build.yaml
-			buildPack, _ := buildTmpl.Clone()
 			buildPack.Requires(resolvedBuildtimeDeps)
 			buildPack.Conflicts(resolvedBuildConflicts)
 

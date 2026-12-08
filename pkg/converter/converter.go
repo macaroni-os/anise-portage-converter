@@ -169,6 +169,60 @@ func (pc *PortageConverter) LoadTrees(treePath []string) error {
 	return nil
 }
 
+func (pc *PortageConverter) reloadTrees() error {
+	err := pc.PurgeTreeIndexes()
+	if err != nil {
+		return err
+	}
+
+	err = pc.LoadTrees(pc.TreePaths)
+	if err != nil {
+		return err
+	}
+
+	if pc.TargetDir == "" || len(pc.Solutions) == 0 {
+		return nil
+	}
+
+	// Load the target tree with the generated packages if it isn't
+	// already inside one of the loaded trees.
+
+	target, err := filepath.Abs(pc.TargetDir)
+	if err != nil {
+		return err
+	}
+	for _, tree := range pc.ForestGuard.GetTrees() {
+		root, err := filepath.Abs(tree.TreePath)
+		if err != nil {
+			return err
+		}
+
+		if isSubPath(root, target) {
+			return nil
+		}
+	}
+
+	return pc.loadTree(target)
+}
+
+// Check if the path is the root directory or a path inside it.
+// Both paths must be absolute.
+func isSubPath(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func IsInStack(stack []string, pkg string) bool {
+	ans := false
+	for _, p := range stack {
+		if p == pkg {
+			ans = true
+			break
+		}
+	}
+	return ans
+}
+
 func (pc *PortageConverter) loadTree(t string) error {
 	if utils.Exists(t) {
 		InfoC(fmt.Sprintf(":evergreen_tree: Loading tree %s...", t))
@@ -531,9 +585,12 @@ func (pc *PortageConverter) createSolution(pkg, treePath string, stack []string,
 
 		}
 
-		if len(bdeps) == 0 && pc.Specs.HasBuildLayer(cacheKey) {
+		// NOTE: cacheKey contains the slot in the category (cat-slot/name)
+		//       instead the build layers use the format cat/name:slot.
+		layerKey := solution.Package.GetPackageNameWithSlot()
+		if len(bdeps) == 0 && pc.Specs.HasBuildLayer(layerKey) {
 			// Check if the packages is present to a layer
-			bLayer, _ := pc.Specs.GetBuildLayer(cacheKey)
+			bLayer, _ := pc.Specs.GetBuildLayer(layerKey)
 			gp := gentoo.GentooPackage{
 				Name:     bLayer.Layer.Name,
 				Category: bLayer.Layer.Category,
@@ -1008,7 +1065,7 @@ func (pc *PortageConverter) Generate() error {
 		}
 	}
 
-	// Stage4: Reload tree and review build dependencies to reduce diamond deps.
+	// Stage4: Reload tree and serialize the build dependencies.
 	if pc.DisableStage4 {
 		InfoC(GetAurora().Bold(fmt.Sprintf("Stage4 Disabled.")))
 	} else {

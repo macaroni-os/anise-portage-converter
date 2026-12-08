@@ -15,22 +15,20 @@ import (
 	anise_tree "github.com/macaroni-os/anise/pkg/v2/tree"
 )
 
-func (pc *PortageConverter) FindRuntimePackages(pTarget *anise_pkg.DefaultPackage) (anise_pkg.DefaultPackages, error) {
-	ans := []*anise_pkg.DefaultPackage{}
+func (pc *PortageConverter) packageIndexes(pTarget *anise_pkg.DefaultPackage) ([]*anise_tree.TreeIdx, error) {
+	// Without version the ForestGuard doesn't match any package.
+	selector := *pTarget
+	if selector.Version == "" {
+		selector.Version = ">=0"
+	}
 
-	runtimeOpts := solver.NewRuntimeSolverOpts()
-	s := solver.NewRuntimeSolver(pc.Config, runtimeOpts)
-
-	// Setup the forest guard for the solver
-	s.SetForestGuard(pc.ForestGuard)
-
-	treesIdx, err := pc.ForestGuard.SearchPackage(pTarget)
+	treesIdx, err := pc.ForestGuard.SearchPackage(&selector)
 	if err != nil {
 		return nil, err
 	}
 
 	if len(treesIdx) == 0 {
-		treesIdx, err = pc.ForestGuard.SearchProvides(pTarget)
+		treesIdx, err = pc.ForestGuard.SearchProvides(&selector)
 		if err != nil {
 			return nil, err
 		}
@@ -40,63 +38,70 @@ func (pc *PortageConverter) FindRuntimePackages(pTarget *anise_pkg.DefaultPackag
 		return nil, fmt.Errorf("no packages found for package %s", pTarget.HumanReadableString())
 	}
 
+	return treesIdx, nil
+}
+
+func (pc *PortageConverter) FindRuntimePackages(pTarget *anise_pkg.DefaultPackage) (anise_pkg.DefaultPackages, error) {
+	ans := anise_pkg.DefaultPackages{}
+
+	treesIdx, err := pc.packageIndexes(pTarget)
+	if err != nil {
+		return nil, err
+	}
+
 	for _, tree := range treesIdx {
 		// Load all availables packages
-
 		versions, _ := tree.GetPackageVersions(pTarget.PackageName())
 
 		for _, version := range versions {
 
-			// Using render engine to read build.yaml
 			defFile := filepath.Join(tree.TreePath, tree.BaseDir, version.Path)
-			runtimePackage, err := anise_tree.ReadDefinitionFile(defFile)
+
+			// Read the definition.yaml or the package from the collection.yaml
+			var p *anise_pkg.DefaultPackage
+			if version.IsCollection() {
+				atom := anise_pkg.NewPackageWithCatThin(pTarget.Category, pTarget.Name, version.Version)
+				p, err = anise_tree.ReadDefinitionFromCollection(defFile, atom)
+			} else {
+				p, err = anise_tree.ReadDefinitionFile(defFile)
+			}
 			if err != nil {
 				return nil, err
 			}
 
-			runtimePackage.SetPath(filepath.Dir(defFile))
-			ans = append(ans, runtimePackage)
-
+			p.SetPath(filepath.Dir(defFile))
+			ans = append(ans, p)
 		}
-
 	}
 
-	return anise_pkg.DefaultPackages(ans), nil
+	return ans, nil
+}
+
+func (pc *PortageConverter) newBuildSolver() *solver.BuildSolver {
+	buildOpts := solver.NewBuildSolverOpts()
+	s := solver.NewBuildSolver(pc.Config, buildOpts)
+
+	// Setup the forest guard for the solver
+	s.SetForestGuard(pc.ForestGuard)
+	s.SetRenderEngine(pc.RenderEngine)
+	return s
 }
 
 func (pc *PortageConverter) FindBuildtimePackages(pTarget *anise_pkg.DefaultPackage) (anise_pkg.DefaultPackages, error) {
-	ans := []*anise_pkg.DefaultPackage{}
+	ans := anise_pkg.DefaultPackages{}
 
-	buildOpts := solver.NewBuildSolverOpts()
-	s := solver.NewBuildSolver(pc.Config, buildOpts)
-
-	// Setup the forest guard for the solver
-	s.SetForestGuard(pc.ForestGuard)
-	s.SetRenderEngine(pc.RenderEngine)
-
-	treesIdx, err := pc.ForestGuard.SearchPackage(pTarget)
+	treesIdx, err := pc.packageIndexes(pTarget)
 	if err != nil {
 		return nil, err
 	}
 
-	if len(treesIdx) == 0 {
-		treesIdx, err = pc.ForestGuard.SearchProvides(pTarget)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if len(treesIdx) == 0 {
-		return nil, fmt.Errorf("no packages found for package %s", pTarget.HumanReadableString())
-	}
+	s := pc.newBuildSolver()
 
 	for _, tree := range treesIdx {
 		// Load all availables packages
-
 		versions, _ := tree.GetPackageVersions(pTarget.PackageName())
 
 		for _, version := range versions {
-
 			cs, pkgPath, err := s.LoadCompilationSpec(tree, version, pTarget)
 			if err != nil {
 				return nil, fmt.Errorf("error on load compilation specs for %s-%s: %s",
@@ -105,124 +110,33 @@ func (pc *PortageConverter) FindBuildtimePackages(pTarget *anise_pkg.DefaultPack
 
 			art := artifact.NewPackageArtifact(pkgPath)
 			art.CompileSpec = cs.ToSpec()
-
 			p := art.GetPackage()
 			p.SetPath(pkgPath)
 			ans = append(ans, p)
-
 		}
-
 	}
 
-	return anise_pkg.DefaultPackages(ans), nil
+	return ans, nil
 }
 
 func (pc *PortageConverter) FindBuildtimePackage(pTarget *anise_pkg.DefaultPackage) (*anise_pkg.DefaultPackage, error) {
-	var ans *anise_pkg.DefaultPackage = nil
-
-	buildOpts := solver.NewBuildSolverOpts()
-	s := solver.NewBuildSolver(pc.Config, buildOpts)
-
-	// Setup the forest guard for the solver
-	s.SetForestGuard(pc.ForestGuard)
-	s.SetRenderEngine(pc.RenderEngine)
-
-	treesIdx, err := pc.ForestGuard.SearchPackage(pTarget)
+	pkgs, err := pc.FindBuildtimePackages(pTarget)
 	if err != nil {
 		return nil, err
 	}
-
-	if len(treesIdx) == 0 {
-		treesIdx, err = pc.ForestGuard.SearchProvides(pTarget)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if len(treesIdx) == 0 {
+	if len(pkgs) == 0 {
 		return nil, fmt.Errorf("no packages found for package %s", pTarget.HumanReadableString())
 	}
-
-	for _, tree := range treesIdx {
-		// Load all availables packages
-
-		versions, _ := tree.GetPackageVersions(pTarget.PackageName())
-
-		for _, version := range versions {
-
-			cs, pkgPath, err := s.LoadCompilationSpec(tree, version, pTarget)
-			if err != nil {
-				return nil, fmt.Errorf("error on load compilation specs for %s-%s: %s",
-					pTarget.PackageName(), version.Version, err.Error())
-			}
-
-			art := artifact.NewPackageArtifact(pkgPath)
-			art.CompileSpec = cs.ToSpec()
-
-			ans = art.GetPackage()
-			ans.SetPath(pkgPath)
-
-			break
-		}
-
-		if ans != nil {
-			break
-		}
-	}
-
-	return ans, nil
+	return pkgs[0], nil
 }
 
 func (pc *PortageConverter) FindRuntimePackage(pTarget *anise_pkg.DefaultPackage) (*anise_pkg.DefaultPackage, error) {
-	var ans *anise_pkg.DefaultPackage = nil
-
-	runtimeOpts := solver.NewRuntimeSolverOpts()
-	s := solver.NewRuntimeSolver(pc.Config, runtimeOpts)
-
-	// Setup the forest guard for the solver
-	s.SetForestGuard(pc.ForestGuard)
-
-	treesIdx, err := pc.ForestGuard.SearchPackage(pTarget)
+	pkgs, err := pc.FindRuntimePackages(pTarget)
 	if err != nil {
 		return nil, err
 	}
-
-	if len(treesIdx) == 0 {
-		treesIdx, err = pc.ForestGuard.SearchProvides(pTarget)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if len(treesIdx) == 0 {
+	if len(pkgs) == 0 {
 		return nil, fmt.Errorf("no packages found for package %s", pTarget.HumanReadableString())
 	}
-
-	for _, tree := range treesIdx {
-		// Load all availables packages
-
-		versions, _ := tree.GetPackageVersions(pTarget.PackageName())
-
-		for _, version := range versions {
-
-			// Using render engine to read build.yaml
-			defFile := filepath.Join(tree.TreePath, tree.BaseDir, version.Path)
-			runtimePackage, err := anise_tree.ReadDefinitionFile(defFile)
-			if err != nil {
-				return nil, err
-			}
-
-			ans = runtimePackage
-			ans.SetPath(filepath.Dir(defFile))
-			break
-
-		}
-
-		if ans != nil {
-			break
-		}
-
-	}
-
-	return ans, nil
+	return pkgs[0], nil
 }

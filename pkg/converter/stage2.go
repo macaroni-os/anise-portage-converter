@@ -99,12 +99,7 @@ func (pc *PortageConverter) Stage2() error {
 
 	InfoC(GetAurora().Bold("Stage2 Starting..."))
 
-	err := pc.PurgeTreeIndexes()
-	if err != nil {
-		return err
-	}
-
-	err = pc.LoadTrees(pc.TreePaths)
+	err := pc.reloadTrees()
 	if err != nil {
 		return err
 	}
