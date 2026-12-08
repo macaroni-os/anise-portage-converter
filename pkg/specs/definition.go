@@ -10,6 +10,7 @@ import (
 	"io/ioutil"
 	"path"
 	"path/filepath"
+	"strings"
 
 	gentoo "github.com/geaaru/pkgs-checker/pkg/gentoo"
 	anise_pkg "github.com/macaroni-os/anise/pkg/package"
@@ -317,19 +318,30 @@ func (s *PortageConverterSpecs) GetRuntimeReplacement(pkg string) (*PortageConve
 	return ans, errors.New("No replacement found for key " + pkg)
 }
 
-func (s *PortageConverterSpecs) HasBuildLayer(pkg string) bool {
+// Return the key used on MapBuildLayer: category/name[:slot]
+// without slot 0 and without sub-slot.
+func buildLayerKey(pkg string) string {
 	gp, err := gentoo.ParsePackageStr(pkg)
-	k := pkg
-	if err == nil && gp.Slot == "0" {
-		// Ensure to skipt slot 0 on key.
-		k = fmt.Sprintf("%s/%s", gp.Category, gp.Name)
+	if err != nil {
+		return pkg
 	}
-	_, ans := s.MapBuildLayer[k]
+
+	// Ignore sub-slot
+	slot := strings.Split(gp.Slot, "/")[0]
+	if slot == "0" || slot == "" {
+		return fmt.Sprintf("%s/%s", gp.Category, gp.Name)
+	}
+
+	return fmt.Sprintf("%s/%s:%s", gp.Category, gp.Name, slot)
+}
+
+func (s *PortageConverterSpecs) HasBuildLayer(pkg string) bool {
+	_, ans := s.MapBuildLayer[buildLayerKey(pkg)]
 	return ans
 }
 
 func (s *PortageConverterSpecs) GetBuildLayer(pkg string) (*PortageConverterBuildLayer, error) {
-	ans, ok := s.MapBuildLayer[pkg]
+	ans, ok := s.MapBuildLayer[buildLayerKey(pkg)]
 	if ok {
 		return ans, nil
 	}
@@ -342,13 +354,7 @@ func (s *PortageConverterSpecs) GenerateBuildLayerMap() {
 	if len(s.BuildLayers) > 0 {
 		for idx, _ := range s.BuildLayers {
 			for _, pkg := range s.BuildLayers[idx].Packages {
-				gp, err := gentoo.ParsePackageStr(pkg)
-				k := pkg
-				if err == nil && gp.Slot == "0" {
-					// Ensure to skipt slot 0 on key.
-					k = fmt.Sprintf("%s/%s", gp.Category, gp.Name)
-				}
-				s.MapBuildLayer[k] = &s.BuildLayers[idx]
+				s.MapBuildLayer[buildLayerKey(pkg)] = &s.BuildLayers[idx]
 			}
 		}
 	}
