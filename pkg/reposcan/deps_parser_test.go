@@ -274,7 +274,7 @@ var _ = Describe("GentooBuilder", func() {
 								Condition:     _gentoo.PkgCondEqual,
 								Version:       "0.9.99",
 								VersionSuffix: "_alpha-r5",
-								Slot:          "",
+								Slot:          "0",
 							},
 						},
 					},
@@ -381,7 +381,7 @@ var _ = Describe("GentooBuilder", func() {
 								Condition:     _gentoo.PkgCondEqual,
 								Version:       "0.9.99",
 								VersionSuffix: "_alpha-r5",
-								Slot:          "",
+								Slot:          "0",
 							},
 						},
 					},
@@ -473,7 +473,7 @@ var _ = Describe("GentooBuilder", func() {
 								Condition:     _gentoo.PkgCondEqual,
 								Version:       "0.9.99",
 								VersionSuffix: "_alpha-r5",
-								Slot:          "",
+								Slot:          "0",
 							},
 						},
 					},
@@ -604,7 +604,7 @@ var _ = Describe("GentooBuilder", func() {
 								Condition:     _gentoo.PkgCondEqual,
 								Version:       "0.9.99",
 								VersionSuffix: "_alpha-r5",
-								Slot:          "",
+								Slot:          "0",
 							},
 						},
 						&GentooDependency{
@@ -919,11 +919,8 @@ var _ = Describe("GentooBuilder", func() {
 			Expect(e4).Should(BeNil())
 			Expect(e5).Should(BeNil())
 		})
-		aggr1, err_aggr := NewGentooDependencyWithSubdeps("", "", []*GentooDependency{d5, d6})
-		It("Check error dor", func() {
-			Expect(err_aggr).Should(BeNil())
-		})
-		dor, err_dor := NewGentooDependencyWithSubdeps("", "", []*GentooDependency{aggr1})
+		// Every element of the || is an alternative.
+		dor, err_dor := NewGentooDependencyWithSubdeps("", "", []*GentooDependency{d5, d6})
 		It("Check error dor", func() {
 			Expect(err_dor).Should(BeNil())
 		})
@@ -1001,11 +998,9 @@ var _ = Describe("GentooBuilder", func() {
 		py37, e3 := NewGentooDependency("dev-lang/python:3.7", "")
 		py36, e4 := NewGentooDependency("dev-lang/python:3.6", "")
 
-		pyContainer, _ := NewGentooDependencyWithSubdeps("", "",
-			[]*GentooDependency{py38, py37, py36})
-
+		// Every element of the || is an alternative.
 		orPy, e5 := NewGentooDependencyWithSubdeps("", "",
-			[]*GentooDependency{pyContainer})
+			[]*GentooDependency{py38, py37, py36})
 		orPy.DepInOr = true
 
 		pytest, e6 := NewGentooDependency("dev-python/pytest", "")

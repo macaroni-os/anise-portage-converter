@@ -317,7 +317,7 @@ func (r *RepoScanResolver) retrieveBuildtimeDeps(atom *RepoScanAtom, last *gento
 			Warning(fmt.Sprintf("[%s] DEPEND Error on parsing '%s': %s", atom.Atom, depend, err.Error()))
 			Warning("Using relations directly.")
 
-			bdeps, err = atom.GetBuildtimeDeps()
+			bdeps, err = atom.getDepends("DEPEND")
 			if err != nil {
 				return err
 			}
@@ -346,10 +346,11 @@ func (r *RepoScanResolver) retrieveBuildtimeDeps(atom *RepoScanAtom, last *gento
 			Warning(fmt.Sprintf("[%s] BDEPEND: Error on parsing '%s': %s", atom.Atom, bdepends, err.Error()))
 			Warning("Using relations directly.")
 
-			bdeps, err = atom.GetBuildtimeDeps()
+			d, err := atom.getDepends("BDEPEND")
 			if err != nil {
 				return err
 			}
+			bdeps = append(bdeps, d...)
 		} else {
 
 			// Retrieve the use flags
@@ -394,129 +395,110 @@ func (r *RepoScanResolver) retrieveBuildtimeDeps(atom *RepoScanAtom, last *gento
 }
 
 func (r *RepoScanResolver) elaborateDepsAndUseFlags(s *EbuildDependencies, opts *specs.PortageResolverOpts) ([]gentoo.GentooPackage, []gentoo.GentooPackage, error) {
+	return r.elaborateGentooDependencies(s.Dependencies, opts)
+}
+
+func (r *RepoScanResolver) elaborateGentooDependencies(gdeps []*GentooDependency, opts *specs.PortageResolverOpts) ([]gentoo.GentooPackage, []gentoo.GentooPackage, error) {
 	deps := []gentoo.GentooPackage{}
 	conflicts := []gentoo.GentooPackage{}
 
-	if len(s.Dependencies) == 0 {
-		return deps, conflicts, nil
-	}
-
-	for _, gdep := range s.Dependencies {
-
-		// TODO: do this recursive
+	for _, gdep := range gdeps {
 		d, c, err := r.elaborateGentooDependency(gdep, opts)
 		if err != nil {
 			return deps, conflicts, err
 		}
 
-		if len(d) > 0 {
-			deps = append(deps, d...)
-		}
-
-		if len(c) > 0 {
-			conflicts = append(conflicts, c...)
-		}
-
+		deps = append(deps, d...)
+		conflicts = append(conflicts, c...)
 	}
 
 	return deps, conflicts, nil
+}
+
+// Check if the use flag is enabled for the resolution.
+func (r *RepoScanResolver) IsEnabledUseFlag(u string, opts *specs.PortageResolverOpts) bool {
+	return opts.IsAdmitUseFlag(u) && !r.IsDisableUseFlag(u)
+}
+
+// Check if the use flag condition (use? or !use?) of the dependency is
+// satisfied.
+func (r *RepoScanResolver) isUseConditionEnabled(gdep *GentooDependency, opts *specs.PortageResolverOpts) bool {
+	enabled := r.IsEnabledUseFlag(gdep.Use, opts)
+	if gdep.UseCondition == gentoo.PkgCondNot {
+		return !enabled
+	}
+	return enabled
+}
+
+func isBlocker(p *gentoo.GentooPackage) bool {
+	return p.Condition == gentoo.PkgCondNot ||
+		p.Condition == gentoo.PkgCondNotLess ||
+		p.Condition == gentoo.PkgCondNotGreater
+}
+
+// Check if the dependency could be resolved with the available packages.
+// It's used to choose the alternative of an || ( ... ).
+func (r *RepoScanResolver) isDepAvailable(gdep *GentooDependency, opts *specs.PortageResolverOpts) bool {
+	if gdep.Dep != nil {
+		if isBlocker(gdep.Dep) {
+			return true
+		}
+		_, err := r.GetLastPackage(gdep.Dep.GetPackageNameWithSlot(), opts)
+		return err == nil
+	}
+
+	if gdep.Use != "" && !r.isUseConditionEnabled(gdep, opts) {
+		// POST: the dependencies of the use flag are not needed.
+		return true
+	}
+
+	alternatives := 0
+	for _, sdep := range gdep.SubDeps {
+		if gdep.DepInOr && sdep.Use != "" && !r.isUseConditionEnabled(sdep, opts) {
+			// The alternatives with use flag disabled are ignored.
+			continue
+		}
+		alternatives++
+
+		available := r.isDepAvailable(sdep, opts)
+		if gdep.DepInOr && available {
+			return true
+		} else if !gdep.DepInOr && !available {
+			return false
+		}
+	}
+
+	// An || without alternatives is satisfied.
+	return !gdep.DepInOr || alternatives == 0
 }
 
 func (r *RepoScanResolver) elaborateGentooDependency(gdep *GentooDependency, opts *specs.PortageResolverOpts) ([]gentoo.GentooPackage, []gentoo.GentooPackage, error) {
 	deps := []gentoo.GentooPackage{}
 	conflicts := []gentoo.GentooPackage{}
 
-	if gdep.Use != "" {
-		not := gdep.UseCondition == gentoo.PkgCondNot
-
-		toIgnore := r.IsDisableUseFlag(gdep.Use) || !opts.IsAdmitUseFlag(gdep.Use)
-		if not {
-			toIgnore = opts.IsAdmitUseFlag(gdep.Use)
-		}
-		// POST: is a use flag GentooDependency
-		if toIgnore {
-			DebugC(
-				GetAurora().Bold(
-					fmt.Sprintf("Found dep with use flag %s. Ignoring it.",
-						gdep.Use)))
-			// Ignore deps
-			return deps, conflicts, nil
-		}
-
-		if len(gdep.SubDeps) > 0 {
-			for _, sdep := range gdep.SubDeps {
-				d, c, err := r.elaborateGentooDependency(sdep, opts)
-				if err != nil {
-					return deps, conflicts, err
-				}
-
-				if len(d) > 0 {
-					deps = append(deps, d...)
-				}
-
-				if len(c) > 0 {
-					conflicts = append(conflicts, c...)
-				}
-
-			}
-		}
-
-	} else if gdep.DepInOr {
-		// NOTE: Ignore OR with sub dependency with use flag.
-
-		for _, sdep := range gdep.SubDeps {
-			if sdep.Dep == nil {
-				// Ignore dep
-				continue
-			}
-
-			not := sdep.UseCondition == gentoo.PkgCondNot
-
-			toIgnore := r.IsDisableUseFlag(sdep.Use) || !opts.IsAdmitUseFlag(sdep.Use)
-			if not {
-				toIgnore = opts.IsAdmitUseFlag(sdep.Use)
-			}
-			// POST: is a use flag GentooDependency
-			if toIgnore {
-				DebugC(
-					GetAurora().Bold(
-						fmt.Sprintf("Found sub dep with use flag %s. Ignoring it.",
-							sdep.Use)))
-				// Ignore deps
-				continue
-			}
-
-			atom, err := r.GetLastPackage(sdep.Dep.GetPackageNameWithSlot(), opts)
-			if err == nil {
-
-				gp, err := atom.ToGentooPackage()
-				if err != nil {
-					return nil, nil, err
-				}
-
-				if !r.DepsWithSlot {
-					gp.Slot = ""
-				}
-
-				if sdep.UseCondition == gentoo.PkgCondNot {
-					conflicts = append(conflicts, *sdep.Dep)
-				} else {
-					deps = append(deps, *gp)
-				}
-
-				break
-			}
-
-		}
-
-	}
-
-	if gdep.Dep != nil {
-
+	switch {
+	case gdep.Dep != nil:
 		// Check if current deps is available.
 		atom, err := r.GetLastPackage(gdep.Dep.GetPackageNameWithSlot(), opts)
-		if err == nil {
+		if err != nil {
+			if isBlocker(gdep.Dep) {
+				// POST: the conflict is not available. Ignoring it.
+				return deps, conflicts, nil
+			}
 
+			if r.IsIgnoreMissingDeps() {
+				Warning(fmt.Sprintf("Dependency %s not found. Ignoring it.",
+					gdep.Dep.GetPackageNameWithSlot()))
+				return deps, conflicts, nil
+			}
+
+			return nil, nil, fmt.Errorf("Dependency %s not found: %s",
+				gdep.Dep.GetPackageNameWithSlot(), err.Error())
+		}
+
+		if isBlocker(gdep.Dep) {
+			conflicts = append(conflicts, *gdep.Dep)
+		} else {
 			gp, err := atom.ToGentooPackage()
 			if err != nil {
 				return nil, nil, err
@@ -526,16 +508,48 @@ func (r *RepoScanResolver) elaborateGentooDependency(gdep *GentooDependency, opt
 				gp.Slot = ""
 			}
 
-			if gdep.Dep.Condition == gentoo.PkgCondNot ||
-				gdep.Dep.Condition == gentoo.PkgCondNotLess ||
-				gdep.Dep.Condition == gentoo.PkgCondNotGreater {
-				conflicts = append(conflicts, *gdep.Dep)
-			} else {
-				deps = append(deps, *gp)
-			}
-
+			deps = append(deps, *gp)
 		}
 
+	case gdep.Use != "":
+		if !r.isUseConditionEnabled(gdep, opts) {
+			DebugC(
+				GetAurora().Bold(
+					fmt.Sprintf("Found dep with use flag %s. Ignoring it.",
+						gdep.Use)))
+			// Ignore deps
+			return deps, conflicts, nil
+		}
+
+		return r.elaborateGentooDependencies(gdep.SubDeps, opts)
+
+	case gdep.DepInOr:
+		// Using the first alternative available.
+		alternatives := 0
+		for _, sdep := range gdep.SubDeps {
+			if sdep.Use != "" && !r.isUseConditionEnabled(sdep, opts) {
+				// The alternatives with use flag disabled are ignored.
+				continue
+			}
+			alternatives++
+
+			if r.isDepAvailable(sdep, opts) {
+				return r.elaborateGentooDependency(sdep, opts)
+			}
+		}
+
+		if alternatives > 0 {
+			if r.IsIgnoreMissingDeps() {
+				Warning(fmt.Sprintf("No alternatives found for %s. Ignoring it.", gdep))
+				return deps, conflicts, nil
+			}
+
+			return nil, nil, fmt.Errorf("No alternatives found for %s", gdep)
+		}
+
+	default:
+		// POST: all-of group
+		return r.elaborateGentooDependencies(gdep.SubDeps, opts)
 	}
 
 	return deps, conflicts, nil
@@ -820,17 +834,21 @@ func (r *RepoScanResolver) KeywordsIsAdmit(atom *RepoScanAtom, p *gentoo.GentooP
 	// This means that all keywords are disabled excluded ~amd64.
 	// So, if i disabled -* i can accept the keywords with ~amd64.
 
-	if len(r.DisabledKeywords) > 0 {
-		ak := strings.Split(keywords, " ")
-		for _, k := range ak {
-			// We need to check all keywords every time
+	if len(r.DisabledKeywords) > 0 && keywords != "" {
+		ans = false
+		for _, k := range strings.Fields(keywords) {
+			disabled := false
 			for _, d := range r.DisabledKeywords {
 				if d == k {
-					ans = false
+					disabled = true
 					break
-				} else if !ans {
-					ans = true
 				}
+			}
+
+			if !disabled {
+				// POST: at least one keyword is admitted.
+				ans = true
+				break
 			}
 		}
 
@@ -848,10 +866,22 @@ func (r *RepoScanResolver) KeywordsIsAdmit(atom *RepoScanAtom, p *gentoo.GentooP
 func (r *RepoScanResolver) assignUseFlags(solution *specs.PortageSolution, uFlags []string, opts *specs.PortageResolverOpts) {
 
 	for _, u := range uFlags {
-		if opts.IsAdmitUseFlag(u) && !r.IsDisableUseFlag(u) {
-			solution.Package.UseFlags = append(solution.Package.UseFlags, u)
-		} else {
-			solution.Package.UseFlags = append(solution.Package.UseFlags, "-"+u)
+		flag := u
+		if !r.IsEnabledUseFlag(u, opts) {
+			flag = "-" + u
+		}
+
+		// The same use flag could be used by DEPEND, BDEPEND and RDEPEND.
+		present := false
+		for _, f := range solution.Package.UseFlags {
+			if f == flag {
+				present = true
+				break
+			}
+		}
+
+		if !present {
+			solution.Package.UseFlags = append(solution.Package.UseFlags, flag)
 		}
 	}
 }

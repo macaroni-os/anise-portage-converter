@@ -481,26 +481,13 @@ func (r *RepoScanGenerator) retrieveRelations(rtype string, depsStr string, atom
 		return err
 	}
 
-	for _, du := range deps.Dependencies {
-
-		if du.Dep != nil {
-			if du.Dep.Condition == gentoo.PkgCondNot {
-				continue
-			}
-
-			atom.AddRelations(du.Dep.GetPackageName())
-			atom.AddRelationsByKind(rtype, du.Dep.GetPackageName())
+	for _, d := range deps.GetDependencies() {
+		if isBlocker(d.Dep) {
+			continue
 		}
 
-		depsList := du.GetDepsList()
-		for _, d := range depsList {
-			if d.Dep.Condition == gentoo.PkgCondNot {
-				continue
-			}
-
-			atom.AddRelations(d.Dep.GetPackageName())
-			atom.AddRelationsByKind(rtype, d.Dep.GetPackageName())
-		}
+		atom.AddRelations(d.Dep.GetPackageName())
+		atom.AddRelationsByKind(rtype, d.Dep.GetPackageName())
 	}
 
 	return nil

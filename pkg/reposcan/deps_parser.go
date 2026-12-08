@@ -39,14 +39,23 @@ func NewGentooDependency(pkg, use string) (*GentooDependency, error) {
 	}
 
 	if pkg != "" {
+		// The strong blocker (!!) is handled as a blocker.
+		if strings.HasPrefix(pkg, "!!") {
+			pkg = pkg[1:]
+		}
+
 		ans.Dep, err = _gentoo.ParsePackageStr(pkg)
 		if err != nil {
 			return nil, err
 		}
 
-		// TODO: Fix support of slot with :=
-		//       Drop it for now.
-		ans.Dep.Slot = strings.ReplaceAll(ans.Dep.Slot, "=", "")
+		// Drop the slot operators (:= and :*) and the sub-slot.
+		slot := strings.TrimRight(ans.Dep.Slot, "=*")
+		slot = strings.Split(slot, "/")[0]
+		if slot == "" {
+			slot = "0"
+		}
+		ans.Dep.Slot = slot
 
 		// TODO: Fix this on parsing phase for handle correctly ${PV}
 		if strings.HasSuffix(ans.Dep.Name, "-") {
@@ -132,19 +141,17 @@ func (r *EbuildDependencies) GetDependencies() []*GentooDependency {
 	}
 
 	// the same dependency could be available in multiple use flags.
-	// It's needed avoid duplicate.
-	m := make(map[string]*GentooDependency, 0)
-
+	// It's needed avoid duplicate. The order is maintained.
+	m := make(map[string]bool, 0)
+	deps := make([]*GentooDependency, 0)
 	for _, p := range ans {
-		m[p.String()] = p
+		if _, present := m[p.String()]; !present {
+			m[p.String()] = true
+			deps = append(deps, p)
+		}
 	}
 
-	ans = make([]*GentooDependency, 0)
-	for _, p := range m {
-		ans = append(ans, p)
-	}
-
-	return ans
+	return deps
 }
 
 func (r *EbuildDependencies) GetUseFlags() []string {
@@ -157,292 +164,114 @@ func (r *EbuildDependencies) GetUseFlags() []string {
 		}
 	}
 
-	// Drop duplicate
-	m := make(map[string]int, 0)
+	// Drop duplicate. The order is maintained.
+	m := make(map[string]bool, 0)
+	flags := []string{}
 	for _, u := range ans {
-		m[u] = 1
+		if _, present := m[u]; !present {
+			m[u] = true
+			flags = append(flags, u)
+		}
 	}
 
-	ans = []string{}
-	for k, _ := range m {
-		ans = append(ans, k)
-	}
-
-	return ans
+	return flags
 }
 
+// Parse the dependencies with one or more dependencies for line.
+// Kept for compatibility: ParseDependencies supports multiple lines.
 func ParseDependenciesMultiline(rdepend string) (*EbuildDependencies, error) {
-	var lastdep []*GentooDependency = make([]*GentooDependency, 0)
-	var pendingDep = false
-	var orDep = false
-	var dep *GentooDependency
+	return ParseDependencies(rdepend)
+}
+
+// Parse the dependencies string (DEPEND, RDEPEND, BDEPEND, etc.) with the
+// syntax defined by the PMS:
+//   - atom (with blockers ! and !!, slot and USE dependencies [...])
+//   - use? ( ... ) and !use? ( ... )
+//   - || ( ... ) where every element is an alternative
+//   - ( ... ) all-of group. Inside an || it's an alternative, outside it's
+//     equal to its dependencies.
+func ParseDependencies(rdepend string) (*EbuildDependencies, error) {
+	ans := &EbuildDependencies{
+		Dependencies: make([]*GentooDependency, 0),
+	}
+
+	// The root node contains the dependencies of the first level.
+	root, _ := NewGentooDependency("", "")
+	stack := []*GentooDependency{root}
+	// The || or use? node that waits the open parenthesis.
+	var pending *GentooDependency
 	var err error
 
-	ans := &EbuildDependencies{
-		Dependencies: make([]*GentooDependency, 0),
-	}
+	// The USE dependencies [...] are dropped.
+	reg := regexp.MustCompile(`\[.*\]`)
 
-	if rdepend != "" {
-		rdepends := strings.Split(rdepend, "\n")
-		for _, rr := range rdepends {
-			rr = strings.TrimSpace(rr)
-			if rr == "" {
-				continue
+	for _, token := range strings.Fields(rdepend) {
+		token = reg.ReplaceAllString(token, "")
+		if token == "" {
+			continue
+		}
+
+		if pending != nil && token != "(" {
+			return nil, fmt.Errorf("expected ( after %s?, found %s", pending.Use, token)
+		}
+
+		parent := stack[len(stack)-1]
+
+		switch {
+		case token == "(":
+			node := pending
+			if node == nil {
+				// POST: all-of group
+				node, _ = NewGentooDependency("", "")
+			}
+			pending = nil
+			stack = append(stack, node)
+
+		case token == ")":
+			if len(stack) == 1 {
+				return nil, errors.New("Unexpected round parenthesis on empty stack")
 			}
 
-			if strings.HasPrefix(rr, "|| (") {
-				orDep = true
-				continue
-			}
+			stack = stack[:len(stack)-1]
+			node := parent
+			parent = stack[len(stack)-1]
 
-			if orDep {
-				rr = strings.TrimSpace(rr)
-				if rr == ")" {
-					orDep = false
-				}
-				continue
-			}
-
-			if strings.Index(rr, "?") > 0 {
-				// use flag present
-
-				if pendingDep {
-					dep, err = lastdep[len(lastdep)-1].AddSubDependency("", rr[:strings.Index(rr, "?")])
-					if err != nil {
-						// Debug
-						Debug("Ignoring subdependency ", rr[:strings.Index(rr, "?")])
-					}
-				} else {
-					dep, err = NewGentooDependency("", rr[:strings.Index(rr, "?")])
-					if err != nil {
-						// Debug
-						Debug("Ignoring dep", rr)
-					} else {
-						ans.Dependencies = append(ans.Dependencies, dep)
-					}
-				}
-
-				if strings.Index(rr, ")") < 0 {
-					pendingDep = true
-					lastdep = append(lastdep, dep)
-				}
-
-				if strings.Index(rr, "|| (") >= 0 {
-					// Ignore dep in or
-					continue
-				}
-
-				fields := strings.Split(rr[strings.Index(rr, "?")+1:], " ")
-				for _, f := range fields {
-					f = strings.TrimSpace(f)
-					if f == ")" || f == "(" || f == "" {
-						continue
-					}
-
-					_, err = dep.AddSubDependency(f, "")
-					if err != nil {
-						// Debug
-						Debug("Ignoring subdependency ", f)
-					}
-				}
-
-			} else if pendingDep {
-				fields := strings.Split(rr, " ")
-				for _, f := range fields {
-					f = strings.TrimSpace(f)
-					if f == ")" || f == "(" || f == "" {
-						continue
-					}
-					_, err = lastdep[len(lastdep)-1].AddSubDependency(f, "")
-					if err != nil {
-						return nil, err
-					}
-				}
-
-				if strings.Index(rr, ")") >= 0 {
-					lastdep = lastdep[:len(lastdep)-1]
-					if len(lastdep) == 0 {
-						pendingDep = false
-					}
-				}
-
+			if node.Use == "" && !node.DepInOr && !parent.DepInOr {
+				// Outside of an OR the group is equal to its dependencies.
+				parent.SubDeps = append(parent.SubDeps, node.SubDeps...)
 			} else {
-				rr = strings.TrimSpace(rr)
-				// Check if there multiple deps in single row
-
-				fields := strings.Split(rr, " ")
-				if len(fields) > 1 {
-					for _, rrr := range fields {
-						rrr = strings.TrimSpace(rrr)
-						if rrr == "" {
-							continue
-						}
-						dep, err := NewGentooDependency(rrr, "")
-						if err != nil {
-							// Debug
-							Debug("Ignoring dep", rr)
-						} else {
-							ans.Dependencies = append(ans.Dependencies, dep)
-						}
-					}
-				} else {
-					dep, err := NewGentooDependency(rr, "")
-					if err != nil {
-						// Debug
-						Debug("Ignoring dep", rr)
-					} else {
-						ans.Dependencies = append(ans.Dependencies, dep)
-					}
-				}
+				parent.SubDeps = append(parent.SubDeps, node)
 			}
 
-		}
+		case token == "||":
+			pending, _ = NewGentooDependency("", "")
+			pending.DepInOr = true
 
-	}
-
-	return ans, nil
-}
-
-func ParseDependencies(rdepend string) (*EbuildDependencies, error) {
-	var idx = 0
-	var last *GentooDependency
-	openParenthesis := 0
-	stack := []*GentooDependency{}
-
-	ans := &EbuildDependencies{
-		Dependencies: make([]*GentooDependency, 0),
-	}
-
-	if rdepend != "" {
-
-		rdepends := strings.Split(rdepend, " ")
-
-		for idx < len(rdepends) {
-			rr := rdepends[idx]
-			rr = strings.TrimSpace(rr)
-
-			// If there is [...] content i drop it before everything
-			reg := regexp.MustCompile(`\[.*\]`)
-			rr = reg.ReplaceAllString(rr, "")
-
-			if rr != "" {
-				//fmt.Println("PARSING ", rr, openParenthesis)
-
-				if rr == "||" {
-					dep, err := NewGentooDependency("", "")
-					if err != nil {
-						return nil, err
-					}
-					dep.DepInOr = true
-
-					if last != nil {
-						last.SubDeps = append(last.SubDeps, dep)
-					} else {
-						ans.Dependencies = append(ans.Dependencies, dep)
-					}
-					stack = append(stack, dep)
-					last = dep
-
-					idx++
-					continue
-				}
-
-				if strings.Index(rr, "?") > 0 {
-					// POST: the string is related to use flags
-					dep, err := NewGentooDependency("", rr[:strings.Index(rr, "?")])
-					if err != nil {
-						return nil, err
-					} else {
-						if last != nil {
-							last.SubDeps = append(last.SubDeps, dep)
-						} else {
-							ans.Dependencies = append(ans.Dependencies, dep)
-						}
-						stack = append(stack, dep)
-						last = dep
-					}
-
-					//fmt.Println("Add pendency ", dep)
-					idx++
-					continue
-				}
-
-				if rr == "(" {
-					// POST: begin subdeps. Nothing to do.
-					if last == nil {
-						return nil, errors.New("Unexpected round parenthesis without USE flag")
-					}
-
-					if openParenthesis > 0 && last.DepInOr {
-						// we need another dep
-						dep, err := last.AddSubDependency("", "")
-						if err != nil {
-							return nil, err
-						}
-						last = dep
-
-						stack = append(stack, dep)
-					}
-
-					openParenthesis++
-					idx++
-					continue
-				}
-
-				if rr == ")" {
-
-					openParenthesis--
-					if last == nil {
-						return nil, errors.New("Unexpected round parenthesis on empty stack")
-					}
-					// POST: end subdeps.
-					if len(stack) > 1 {
-
-						if stack[len(stack)-2].DepInOr == true && idx < len(rdepends)-2 &&
-							strings.TrimSpace(rdepends[idx+1]) != "(" && strings.TrimSpace(rdepends[idx+1]) != ")" &&
-							strings.TrimSpace(rdepends[idx+2]) != ")" &&
-							// is not a use?
-							!strings.Contains(strings.TrimSpace(rdepends[idx+1]), "?") {
-							stack = stack[:len(stack)-2]
-							if len(stack) > 0 {
-								last = stack[len(stack)-1]
-							} else {
-								last = nil
-							}
-						} else {
-							stack = stack[:len(stack)-1]
-							last = stack[len(stack)-1]
-						}
-					} else {
-						stack = []*GentooDependency{}
-						last = nil
-					}
-
-					idx++
-					continue
-				}
-
-				if len(stack) > 0 {
-					_, err := last.AddSubDependency(rr, "")
-					if err != nil {
-						return nil, errors.New("Invalid dep " + rr + ": " + err.Error())
-					}
-				} else {
-
-					dep, err := NewGentooDependency(rr, "")
-					if err != nil {
-						// Debug
-						Debug("Ignoring dep", rr)
-					} else {
-						ans.Dependencies = append(ans.Dependencies, dep)
-					}
-				}
+		case len(token) > 1 && strings.HasSuffix(token, "?"):
+			pending, err = NewGentooDependency("", strings.TrimSuffix(token, "?"))
+			if err != nil {
+				return nil, err
 			}
 
-			idx++
-		}
+		default:
+			dep, err := NewGentooDependency(token, "")
+			if err != nil {
+				if len(stack) == 1 {
+					Debug("Ignoring dep", token)
+					continue
+				}
+				return nil, errors.New("Invalid dep " + token + ": " + err.Error())
+			}
 
+			parent.SubDeps = append(parent.SubDeps, dep)
+		}
 	}
+
+	if pending != nil || len(stack) > 1 {
+		return nil, errors.New("Missing round parenthesis close")
+	}
+
+	ans.Dependencies = root.SubDeps
 
 	return ans, nil
 }
