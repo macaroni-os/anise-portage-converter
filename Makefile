@@ -6,6 +6,9 @@ EXTNAME := $(shell basename $(shell pwd))
 override LDFLAGS += -X "github.com/macaroni-os/anise-portage-converter/pkg/converter.BuildTime=$(shell date -u '+%Y-%m-%d %I:%M:%S %Z')"
 override LDFLAGS += -X "github.com/macaroni-os/anise-portage-converter/pkg/converter.BuildCommit=$(shell git rev-parse HEAD)"
 
+GOBIN := $(shell go env GOPATH)/bin/
+GINKGO := $(GOBIN)/ginkgo
+
 all: build install
 
 build:
@@ -19,14 +22,12 @@ install: build
 deps:
 	go env
 	# Installing dependencies...
-	GO111MODULE=on go install -mod=mod golang.org/x/lint/golint
-	GO111MODULE=on go install -mod=mod github.com/onsi/ginkgo/v2/ginkgo
-	ginkgo version
+	GOBIN=$(GOBIN) go install -mod=mod github.com/onsi/ginkgo/v2/ginkgo
+	$(GINKGO) version
 
 .PHONY: test
 test: deps
-	GO111MODULE=off go get github.com/onsi/ginkgo/v2/ginkgo
-	ginkgo -r -race -flake-attempts 3 ./...
+	$(GINKGO) -r -flake-attempts 3 ./...
 
 .PHONY: coverage
 coverage:
