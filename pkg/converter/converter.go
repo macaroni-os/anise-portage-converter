@@ -511,7 +511,11 @@ func (pc *PortageConverter) createSolution(pkg, treePath string, stack []string,
 		var bdeps []gentoo.GentooPackage = make([]gentoo.GentooPackage, 0)
 		for _, bdep := range solution.BuildDeps {
 
-			DebugC(fmt.Sprintf("[%s] Analyzing buildtime dep %s...", pkg, bdep.GetPackageName()))
+			selector := bdep.Condition.String() + bdep.String()
+			if bdep.Slot != "" && bdep.Slot != "0" {
+				selector += ":" + bdep.Slot
+			}
+			DebugC(fmt.Sprintf("[%s] Resolving build dependency %s...", pkg, selector))
 
 			if pc.IsDep2Skip(&bdep, true) {
 				DebugC(fmt.Sprintf("[%s] Skipped dependency %s", pkg, bdep.GetPackageName()))
@@ -550,6 +554,7 @@ func (pc *PortageConverter) createSolution(pkg, treePath string, stack []string,
 				// Check if there is a runtime deps/provide for this
 				p, _ := pc.FindRuntimePackages(dep)
 				if p == nil {
+					DebugC(fmt.Sprintf("[%s] Generating specs for build dependency %s", pkg, dep.PackageName()))
 					// Now we use the same treePath.
 					err := pc.createSolution(dep_str, treePath, stack, artefact)
 					if err != nil {
@@ -559,8 +564,8 @@ func (pc *PortageConverter) createSolution(pkg, treePath string, stack []string,
 					bdeps = pc.AppendIfNotPresent(bdeps, bdep)
 				} else {
 
-					DebugC(fmt.Sprintf("[%s] For buildtime dep %s is used package %s",
-						pkg, bdep.GetPackageName(), p[0].HumanReadableString()))
+					DebugC(fmt.Sprintf("[%s] Build dependency %s resolved to %s from the runtime tree",
+						pkg, dep.PackageName(), p[0].HumanReadableString()))
 
 					gp := gentoo.GentooPackage{
 						Name:     p[0].GetName(),
@@ -571,8 +576,8 @@ func (pc *PortageConverter) createSolution(pkg, treePath string, stack []string,
 					bdeps = pc.AppendIfNotPresent(bdeps, gp)
 				}
 			} else {
-				DebugC(fmt.Sprintf("[%s] For build-time dep %s is used package %s",
-					pkg, bdep.GetPackageName(), p[0].HumanReadableString()))
+				DebugC(fmt.Sprintf("[%s] Build dependency %s resolved to %s from the build tree",
+					pkg, dep.PackageName(), p[0].HumanReadableString()))
 
 				gp := gentoo.GentooPackage{
 					Name:     p[0].GetName(),
@@ -1030,6 +1035,15 @@ func (pc *PortageConverter) Generate() error {
 			err = buildPack.WriteBuildDefinition(buildFile)
 			if err != nil {
 				return err
+			}
+
+			if pc.Config.GetGeneral().Debug {
+				requires := make([]string, 0, len(buildPack.GetRequires()))
+				for _, dep := range buildPack.GetRequires() {
+					requires = append(requires, fmt.Sprintf("%s/%s@%s", dep.Category, dep.Name, dep.Version))
+				}
+				DebugC(fmt.Sprintf("Stage1 [%s] Build requirements written to %s %v",
+					bPack.HumanReadableString(), buildFile, requires))
 			}
 
 			if pc.WithPortagePkgs {
