@@ -430,7 +430,7 @@ func (d *Dockerv3) CreateBuildImage(art *artifact.PackageArtifact,
 		art.GetPackage().HumanReadableString()))
 
 	// Copy the working directory on staging dir
-	err = fhelpers.CopyDir(art.Path, workdir)
+	err = fhelpers.CopyDirNoSync(art.Path, workdir)
 	if err != nil {
 		return fmt.Errorf("Error on copy file on workdir %s: %s",
 			workdir, err.Error())
@@ -894,17 +894,18 @@ func (d *Dockerv3) GeneratePackage(art *artifact.PackageArtifact,
 
 	art.CompileSpec.GetPackage().SetBuildTimestamp(time.Now().String())
 
+	// Generate extra-metadata.json file. The metadata.yaml contains
+	// its checksums.
+	err = art.WriteExtraMetadata(builddir)
+	if err != nil {
+		return err
+	}
+
 	// Generate metadata.yaml file.
 	// Set CachePath equals to Path in order to use deprecated Checksum calculation.
 	metadataFile := filepath.Join(builddir, art.GetPackage().GetFingerPrint()+
 		"."+pkg.PackageMetaSuffix)
 	err = art.WriteYaml(metadataFile)
-	if err != nil {
-		return err
-	}
-
-	// Generate extra-metadata.json file
-	err = art.WriteExtraMetadata(builddir)
 	if err != nil {
 		return err
 	}

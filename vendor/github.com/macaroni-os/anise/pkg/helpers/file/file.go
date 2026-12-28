@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"io/ioutil"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -189,7 +188,7 @@ func ExistsLink(name string) bool {
 }
 
 func Read(file string) (string, error) {
-	dat, err := ioutil.ReadFile(file)
+	dat, err := os.ReadFile(file)
 	if err != nil {
 		return "", err
 	}
@@ -316,6 +315,17 @@ func CopyDir(src string, dst string) (err error) {
 	dst = filepath.Clean(dst)
 	return copy.Copy(src, dst, copy.Options{
 		Sync:      true,
+		OnSymlink: func(string) copy.SymlinkAction { return copy.Shallow }})
+}
+
+// CopyDirNoSync is like CopyDir but without the fsync of every file.
+// It's faster with a lot of files, but the files could be lost on system
+// crash: to use only for temporary directories.
+func CopyDirNoSync(src string, dst string) (err error) {
+	src = filepath.Clean(src)
+	dst = filepath.Clean(dst)
+	return copy.Copy(src, dst, copy.Options{
+		Sync:      false,
 		OnSymlink: func(string) copy.SymlinkAction { return copy.Shallow }})
 }
 

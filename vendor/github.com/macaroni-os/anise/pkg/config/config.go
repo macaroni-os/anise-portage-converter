@@ -6,7 +6,6 @@ package config
 
 import (
 	"fmt"
-	"io/ioutil"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	fileHelper "github.com/macaroni-os/anise/pkg/helpers/file"
+	"github.com/macaroni-os/anise/pkg/helpers/userns"
 	pkg "github.com/macaroni-os/anise/pkg/package"
 
 	"github.com/pkg/errors"
@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	AniseVersion     = "0.47.2"
+	AniseVersion     = "0.49.1"
 	AniseEnvPrefix   = "ANISE"
 	AniseForkVersion = ""
 )
@@ -63,22 +63,43 @@ type AniseGeneralConfig struct {
 	SpinnerCharset  int  `yaml:"spinner_charset,omitempty" json:"spinner_charset,omitempty" mapstructure:"spinner_charset"`
 	FatalWarns      bool `yaml:"fatal_warnings,omitempty" json:"fatal_warnings,omitempty" mapstructure:"fatal_warnings"`
 
-	ClientTimeout    int  `yaml:"client_timeout,omitempty" json:"client_timeout,omitempty" mapstructure:"client_timeout,omitempty"`
-	ClientMultiFetch int  `yaml:"client_multifetch,omitempty" json:"client_multifetch,omitempty" mapstructure:"client_multifetch,omitempty"`
-	ClientEncodeURL  bool `yaml:"client_encodeurl,omitempty" json:"client_encodeurl,omitempty" mapstructure:"client_encodeurl,omitempty"`
+	ClientTimeout      int    `yaml:"client_timeout,omitempty" json:"client_timeout,omitempty" mapstructure:"client_timeout,omitempty"`
+	ClientMultiFetch   int    `yaml:"client_multifetch,omitempty" json:"client_multifetch,omitempty" mapstructure:"client_multifetch,omitempty"`
+	ClientRetries      int    `yaml:"client_retries,omitempty" json:"client_retries,omitempty" mapstructure:"client_retries,omitempty"`
+	ClientRateLimit    int    `yaml:"client_rate_limit,omitempty" json:"client_rate_limit,omitempty" mapstructure:"client_rate_limit,omitempty"`
+	ClientRateDuration string `yaml:"client_rate_duration,omitempty" json:"client_rate_duration,omitempty" mapstructure:"client_rate_duration,omitempty"`
+	ClientEncodeURL    bool   `yaml:"client_encodeurl,omitempty" json:"client_encodeurl,omitempty" mapstructure:"client_encodeurl,omitempty"`
 
 	OverwriteDirPerms bool `yaml:"overwrite_dir_perms,omitempty" json:"overwrite_dir_perms,omitempty" mapstructure:"overwrite_dir_perms,omitempty"`
 }
 
 type AniseBoxConfig struct {
-	// Box Backend (possible values: pivot, fchroot)
+	// Box Backend (possible values: pivot, fchroot, native, buildah)
 	Backend     string       `yaml:"backend,omitempty" json:"backend,omitempty" mapstructure:"backend,omitempty"`
 	FchrootOpts *FchrootOpts `yaml:"fchroot_opts,omitempty" json:"fchroot_opts,omitempty" mapstructure:"fchroot_opts,omitempty"`
+	NativeOpts  *NativeOpts  `yaml:"native_opts,omitempty" json:"native_opts,omitempty" mapstructure:"native_opts,omitempty"`
+	BuildahOpts *BuildahOpts `yaml:"buildah_opts,omitempty" json:"buildah_opts,omitempty" mapstructure:"buildah_opts,omitempty"`
 }
 
 type AniseSolverOptions struct {
 	Type           string `yaml:"type,omitempty" json:"type,omitempty" mapstructure:"type"`
 	Implementation string `yaml:"implementation,omitempty" json:"implementation,omitempty" mapstructure:"implementation"`
+
+	// Max number of combinations of versions to analyze on install.
+	MaxAttempts int `yaml:"max_attempts,omitempty" json:"max_attempts,omitempty" mapstructure:"max_attempts"`
+}
+
+// DefaultSolverMaxAttempts is the value of the option solver.max_attempts
+// when it isn't defined.
+const DefaultSolverMaxAttempts = 50
+
+// GetMaxAttempts returns the max number of attempts of the solver or
+// the default value if the option isn't defined or it isn't valid.
+func (o *AniseSolverOptions) GetMaxAttempts() int {
+	if o.MaxAttempts <= 0 {
+		return DefaultSolverMaxAttempts
+	}
+	return o.MaxAttempts
 }
 
 type AniseSystemConfig struct {
@@ -143,7 +164,7 @@ func (sc *AniseSystemConfig) GetSystemPkgsCacheDirPath() (ans string) {
 		cachepath = sc.PkgsCachePath
 	} else {
 		// Create dynamic cache for test suites
-		cachepath, _ = ioutil.TempDir(os.TempDir(), "cachepkgs")
+		cachepath, _ = os.MkdirTemp(os.TempDir(), "cachepkgs")
 	}
 
 	if filepath.IsAbs(cachepath) {
@@ -254,8 +275,10 @@ type AniseConfig struct {
 	PackagesMaskDir      []string          `yaml:"packages_maskdir,omitempty" mapstructure:"packages_maskdir,omitempty"`
 	ConfigProtectSkip    bool              `yaml:"config_protect_skip,omitempty" mapstructure:"config_protect_skip"`
 	ConfigFromHost       bool              `yaml:"config_from_host,omitempty" mapstructure:"config_from_host"`
-	CacheRepositories    []AniseRepository `yaml:"repetitors,omitempty" mapstructure:"repetitors"`
 	SystemRepositories   []AniseRepository `yaml:"repositories,omitempty" mapstructure:"repositories"`
+
+	// Servers used before the urls of the repositories.
+	Repeaters []AniseRepeater `yaml:"repeaters,omitempty" mapstructure:"repeaters"`
 
 	FinalizerEnvs []AniseKV `json:"finalizer_envs,omitempty" yaml:"finalizer_envs,omitempty" mapstructure:"finalizer_envs,omitempty"`
 
@@ -328,6 +351,9 @@ func GenDefault(viper *v.Viper) {
 	viper.SetDefault("general.overwrite_dir_perms", false)
 	viper.SetDefault("general.client_timeout", 3600)
 	viper.SetDefault("general.client_multifetch", 2)
+	viper.SetDefault("general.client_retries", 3)
+	viper.SetDefault("general.client_rate_limit", 0)
+	viper.SetDefault("general.client_rate_duration", "")
 	viper.SetDefault("general.client_encodeurl", true)
 
 	u, err := user.Current()
@@ -341,7 +367,13 @@ func GenDefault(viper *v.Viper) {
 	viper.SetDefault("system.database_engine", "boltdb")
 	viper.SetDefault("system.database_path", "/var/cache/anise")
 	viper.SetDefault("system.rootfs", "/")
-	viper.SetDefault("system.tmpdir_base", filepath.Join(os.TempDir(), "tmpanise"))
+
+	// Avoid to share the directory between users.
+	tmpdir := "tmpanise"
+	if uid := userns.HostUid(); uid != 0 {
+		tmpdir = fmt.Sprintf("tmpanise-%d", uid)
+	}
+	viper.SetDefault("system.tmpdir_base", filepath.Join(os.TempDir(), tmpdir))
 	viper.SetDefault("system.pkgs_cache_path", "packages")
 
 	viper.SetDefault("repos_confdir", []string{"/etc/anise/repos.conf.d"})
@@ -352,11 +384,11 @@ func GenDefault(viper *v.Viper) {
 	viper.SetDefault("config_protect_skip", false)
 	// TODO: Set default to false when we are ready for migration.
 	viper.SetDefault("config_from_host", true)
-	viper.SetDefault("cache_repositories", []string{})
 	viper.SetDefault("system_repositories", []string{})
 	viper.SetDefault("finalizer_envs", make(map[string]string, 0))
 
 	viper.SetDefault("solver.type", "")
+	viper.SetDefault("solver.max_attempts", DefaultSolverMaxAttempts)
 
 	viper.SetDefault("tar_flows.mutex4dir", true)
 	viper.SetDefault("tar_flows.max_openfiles", 100)
@@ -367,8 +399,10 @@ func GenDefault(viper *v.Viper) {
 func (c *AniseConfig) GetSystemDB() pkg.PackageDatabase {
 	switch AniseCfg.GetSystem().DatabaseEngine {
 	case "boltdb":
-		return pkg.NewBoltDatabase(
-			filepath.Join(AniseCfg.GetSystem().GetSystemRepoDatabaseDirPath(), "anise.db"))
+		// NOTE: The directory is created by the database on first use.
+		return pkg.NewBoltDatabase(filepath.Join(
+			AniseCfg.GetSystem().Rootfs,
+			AniseCfg.GetSystem().DatabasePath, "anise.db"))
 	default:
 		return pkg.NewInMemoryDatabase(true)
 	}
@@ -436,6 +470,15 @@ func (c *AniseConfig) GetLogging() *AniseLoggingConfig {
 
 func (c *AniseConfig) GetGeneral() *AniseGeneralConfig {
 	return &c.General
+}
+
+// GetClientMultiFetch returns the number of parallel downloads
+// for every repository (at least 1).
+func (c *AniseGeneralConfig) GetClientMultiFetch() int {
+	if c.ClientMultiFetch < 1 {
+		return 1
+	}
+	return c.ClientMultiFetch
 }
 
 func (c *AniseConfig) GetSystem() *AniseSystemConfig {
@@ -527,7 +570,7 @@ func (c *AniseSystemConfig) TempDir(pattern string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return ioutil.TempDir(c.TmpDirBase, pattern)
+	return os.MkdirTemp(c.TmpDirBase, pattern)
 }
 
 func (c *AniseSystemConfig) TempFile(pattern string) (*os.File, error) {
@@ -535,5 +578,5 @@ func (c *AniseSystemConfig) TempFile(pattern string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return ioutil.TempFile(c.TmpDirBase, pattern)
+	return os.CreateTemp(c.TmpDirBase, pattern)
 }

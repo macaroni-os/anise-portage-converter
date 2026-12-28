@@ -5,7 +5,7 @@ See AUTHORS and LICENSE for the license details and contributors.
 package installer
 
 import (
-	"io/ioutil"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -13,6 +13,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	. "github.com/macaroni-os/anise/pkg/config"
+	"github.com/macaroni-os/anise/pkg/helpers/userns"
 	. "github.com/macaroni-os/anise/pkg/logger"
 )
 
@@ -35,9 +36,13 @@ func LoadConfigProtectConfs(c *AniseConfig) error {
 
 		Debug("Parsing Config Protect Directory", cdir, "...")
 
-		files, err := ioutil.ReadDir(cdir)
+		files, err := os.ReadDir(cdir)
 		if err != nil {
-			Debug("Skip dir", cdir, ":", err.Error())
+			if userns.IsRootless() && os.IsPermission(err) {
+				Warning("Skip dir", cdir, ":", err.Error())
+			} else {
+				Debug("Skip dir", cdir, ":", err.Error())
+			}
 			continue
 		}
 
@@ -51,7 +56,7 @@ func LoadConfigProtectConfs(c *AniseConfig) error {
 				continue
 			}
 
-			content, err := ioutil.ReadFile(path.Join(cdir, file.Name()))
+			content, err := os.ReadFile(path.Join(cdir, file.Name()))
 			if err != nil {
 				Warning("On read file", file.Name(), ":", err.Error())
 				Warning("File", file.Name(), "skipped.")

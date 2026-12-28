@@ -35,6 +35,8 @@ type InstallOpts struct {
 	// Packages limits the upgrade analysis to the installed
 	// packages in input.
 	Packages []string
+	// Report enables the list of the operations returned by GetReport.
+	Report bool
 }
 
 func (m *ArtifactsManager) sortPackages2Install(
@@ -58,6 +60,17 @@ func (m *ArtifactsManager) sortPackages2Install(
 	s = nil
 
 	return ans, nil
+}
+
+// showSolverReasons shows the versions discarded by the solver.
+func (m *ArtifactsManager) showSolverReasons(reasons *[]*solver.SolverReason) {
+	if len(*reasons) == 0 {
+		return
+	}
+	Warning("Versions discarded by the solver:")
+	for _, r := range *reasons {
+		Warning(" - " + r.String())
+	}
 }
 
 func (m *ArtifactsManager) showPackage2install(
@@ -121,12 +134,15 @@ func (m *ArtifactsManager) ShowReposRevision() error {
 }
 
 func (m *ArtifactsManager) Install(opts *InstallOpts, targetRootfs string,
-	packs ...*pkg.DefaultPackage) error {
+	packs ...*pkg.DefaultPackage) (ans error) {
 
 	mapRepos := make(map[string]*wagon.WagonRepository, 0)
 	errs := []error{}
 
 	m.Setup()
+	m.resetReport()
+	// Store the error for the report on every return.
+	defer func() { m.lastError = ans }()
 
 	err := m.ShowReposRevision()
 	if err != nil {
@@ -167,7 +183,10 @@ func (m *ArtifactsManager) Install(opts *InstallOpts, targetRootfs string,
 	(*s).SetDatabase(m.Database)
 	pkgs2Install, pkgs2Remove, err := (*s).Install(pkgsToInstall)
 	SpinnerStop()
+	// NOTE: The pointer returned by the solver keeps it in memory.
+	m.SolverReasons = *(*s).GetReasons()
 	if err != nil {
+		m.showSolverReasons(m.GetReasons())
 		return err
 	}
 	// Cleanup solver and memory
@@ -186,7 +205,8 @@ func (m *ArtifactsManager) Install(opts *InstallOpts, targetRootfs string,
 		}
 
 		if opts.Pretend {
-			return nil
+			return m.planOperations(pkgs2Install,
+				artifact.NewArtifactsPack(), pkgs2Remove, opts.Report)
 		}
 
 		if opts.Ask && !opts.ShowInstallOrder {
@@ -201,77 +221,18 @@ func (m *ArtifactsManager) Install(opts *InstallOpts, targetRootfs string,
 	}
 
 	// Step 5. Download all packages to install.
-	fail := false
 	InfoC(fmt.Sprintf(":truck:Downloading %d packages...",
 		len(pkgs2Install.Artifacts)))
-	ndownloads := len(pkgs2Install.Artifacts)
-	for idx, art := range pkgs2Install.Artifacts {
-		repoName := art.GetRepository()
-
-		if repoName == "" {
-			return fmt.Errorf(
-				"Unexpected repository string for package %s",
-				art.GetPackage().PackageName())
-		}
-
-		var wr *wagon.WagonRepository
-		// Create WagonRepository if not present
-		if _, ok := mapRepos[repoName]; !ok {
-
-			repobasedir := m.Config.GetSystem().GetRepoDatabaseDirPath(repoName)
-			repo, err := m.Config.GetSystemRepository(repoName)
-			if err != nil {
-				Error(
-					fmt.Sprintf("Repository not found for artefact %s",
-						art.GetPackage().HumanReadableString()))
-				fail = true
-				continue
-			}
-
-			wr = wagon.NewWagonRepository(repo)
-			err = wr.ReadWagonIdentify(repobasedir)
-			if err != nil {
-				fail = true
-				Error("Error on read repository identity file: " + err.Error())
-				continue
-			}
-
-			mapRepos[repoName] = wr
-		} else {
-			wr = mapRepos[repoName]
-		}
-
-		msg := fmt.Sprintf(
-			"[%3d of %3d] %-65s - %-15s",
-			aurora.Bold(aurora.BrightMagenta(idx+1)),
-			aurora.Bold(aurora.BrightMagenta(ndownloads)),
-			fmt.Sprintf("%s::%s", art.GetPackage().PackageName(),
-				art.GetPackage().Repository,
-			),
-			art.GetPackage().GetVersion())
-
-		err = m.DownloadPackage(art, wr, msg)
-		if err != nil {
-			fail = true
-			fmt.Println(fmt.Sprintf(
-				"Error on download artifact %s: %s",
-				art.GetPackage().HumanReadableString(),
-				err.Error()))
-			Error(fmt.Sprintf(":package:%s # download failed :fire:",
-				msg))
-		} else {
-			Info(fmt.Sprintf(":package:%s # downloaded :check_mark:",
-				msg))
-		}
-
-	}
-
-	if fail {
-		return errors.New("Error on download phase.")
+	err = m.downloadArtifacts(pkgs2Install.Artifacts, mapRepos)
+	if err != nil {
+		return err
 	}
 	if opts.DownloadOnly {
-		return nil
+		return m.planOperations(pkgs2Install,
+			artifact.NewArtifactsPack(), pkgs2Remove, opts.Report)
 	}
+
+	fail := false
 
 	InfoC(fmt.Sprintf(":brain:Sorting %d packages operations...",
 		len(pkgs2Install.Artifacts)+len(pkgs2Remove.Artifacts)))
@@ -287,6 +248,8 @@ func (m *ArtifactsManager) Install(opts *InstallOpts, targetRootfs string,
 	if err != nil {
 		return err
 	}
+
+	results := m.loadOperations(installOps, opts.Report)
 
 	if opts.ShowInstallOrder {
 		InfoC(":brain:Install order:")
@@ -339,12 +302,14 @@ func (m *ArtifactsManager) Install(opts *InstallOpts, targetRootfs string,
 					stone.HumanReadableString(),
 					err.Error()))
 				fail = true
+				results[idx].setFailed(err)
 				if !opts.Force {
 					return err
 				} else {
 					errs = append(errs, err)
 				}
 			} else {
+				results[idx].setDone(op.Action)
 				Info(fmt.Sprintf(":recycle: %s # removed :check_mark:", msg))
 			}
 		case solver.AddPackage:
@@ -355,17 +320,20 @@ func (m *ArtifactsManager) Install(opts *InstallOpts, targetRootfs string,
 			err = m.InstallPackage(art, r, targetRootfs)
 			if err != nil {
 				Error(fmt.Sprintf(":package:%s # install failed :fire:", msg))
+				results[idx].setFailed(err)
 				errs = append(errs, fmt.Errorf(
 					"%s::%s - error: %s", art.GetPackage().PackageName(),
 					art.GetPackage().Repository,
 					err.Error()))
 				fail = true
 			} else {
+				results[idx].setDone(op.Action)
 				Info(fmt.Sprintf(":shortcake:%s # installed :check_mark:", msg))
 			}
 
 			err = m.RegisterPackage(art, r, opts.Force)
 			if err != nil {
+				results[idx].setFailed(err)
 				Error(fmt.Sprintf(
 					"Error on register artifact %s: %s",
 					art.GetPackage().HumanReadableString(),
@@ -384,7 +352,7 @@ func (m *ArtifactsManager) Install(opts *InstallOpts, targetRootfs string,
 	// Run finalizers of the installed packages
 	// sorted for action
 	if !opts.SkipFinalizers {
-		for _, op := range *installOps {
+		for idx, op := range *installOps {
 			if op.Action != solver.AddPackage {
 				continue
 			}
@@ -393,6 +361,7 @@ func (m *ArtifactsManager) Install(opts *InstallOpts, targetRootfs string,
 			r := mapRepos[art.GetRepository()]
 			err = m.ExecuteFinalizer(art, r, true, targetRootfs)
 			if err != nil {
+				results[idx].addError(err)
 				fail = true
 			}
 		}
@@ -429,7 +398,7 @@ func (m *ArtifactsManager) _install_s1(
 	for _, p := range *syspkgs {
 		if p.HasProvides() {
 			for _, pp := range p.GetProvides() {
-				provMap[pp.PackageName()] = p.(*pkg.DefaultPackage)
+				provMap[pp.PackageName()] = p
 			}
 		}
 	}

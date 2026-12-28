@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"path"
 	"path/filepath"
@@ -58,8 +57,17 @@ type PackageArtifact struct {
 	BuildImageHash string `json:"hash_buildimage,omitempty" yaml:"hash_buildimage,omitempty"`
 	FinalImageHash string `json:"hash_finalimage,omitempty" yaml:"hash_finalimage,omitempty"`
 
+	// Checksums of the file with the extra metadata. Not available in the
+	// packages built with the previous versions.
+	ExtraMetadataChecksums Checksums `json:"extra_metadata_checksums,omitempty" yaml:"extra_metadata_checksums,omitempty"`
+
 	ToGenerate bool           `json:"-" yaml:"-"`
 	Metadata   *ExtraMetadata `json:"-" yaml:"-"`
+
+	// Checksums calculated on download. If available they are
+	// used by Verify to avoid reading the file again, otherwise
+	// they are calculated by Verify reading the file.
+	downloadChecksums Checksums
 }
 
 func (p *PackageArtifact) SetBuildImageHash(h string)       { p.BuildImageHash = h }
@@ -220,9 +228,9 @@ func (a *PackageArtifact) GetPackage() *pkg.DefaultPackage {
 	var ans *pkg.DefaultPackage = nil
 
 	if a.Runtime != nil {
-		ans = a.Runtime.Clone().(*pkg.DefaultPackage)
+		ans = a.Runtime.Clone()
 	} else if a.CompileSpec != nil && a.CompileSpec.Package != nil {
-		ans = a.CompileSpec.Package.Clone().(*pkg.DefaultPackage)
+		ans = a.CompileSpec.Package.Clone()
 
 		// Add copy entry as dependencies
 		if len(a.CompileSpec.Copy) > 0 {
@@ -230,7 +238,7 @@ func (a *PackageArtifact) GetPackage() *pkg.DefaultPackage {
 
 				if a.CompileSpec.Copy[idx].Package != nil {
 					ans.PackageRequires = append(ans.PackageRequires,
-						a.CompileSpec.Copy[idx].Package.Clone().(*pkg.DefaultPackage),
+						a.CompileSpec.Copy[idx].Package.Clone(),
 					)
 				}
 			}
@@ -267,17 +275,30 @@ func (a *PackageArtifact) Hash() error {
 	return a.Checksums.Generate(a)
 }
 
+// SetDownloadChecksums sets the checksums calculated on download
+// of the file available in CachePath.
+func (a *PackageArtifact) SetDownloadChecksums(c Checksums) {
+	a.downloadChecksums = c
+}
+
 func (a *PackageArtifact) Verify() error {
-	sum := Checksums{}
-	if err := sum.Generate(a); err != nil {
-		return err
+	if len(a.downloadChecksums) == 0 {
+		algos := a.Checksums.VerificationHashes()
+		if len(algos) == 0 {
+			// POST: nothing to verify.
+			return nil
+		}
+
+		// Calculate only the algorithms available in the artifact
+		// reading the file.
+		sums := Checksums{}
+		if err := sums.GenerateFile(a.CachePath, algos); err != nil {
+			return err
+		}
+		a.SetDownloadChecksums(sums)
 	}
 
-	if err := sum.Compare(a.Checksums); err != nil {
-		return err
-	}
-
-	return nil
+	return a.downloadChecksums.Compare(a.Checksums)
 }
 
 func (a *PackageArtifact) GetRepository() string {
@@ -308,8 +329,15 @@ func (a *PackageArtifact) GetVersion() string {
 	return ans
 }
 
+// GetExtraMetadataFileName returns the name of the file with the extra metadata.
+func (p *PackageArtifact) GetExtraMetadataFileName() string {
+	return p.GetPackage().GetFingerPrint() + ExtraMetadataSuffix + ".zstd"
+}
+
+// WriteExtraMetadata writes the file with the extra metadata and sets its
+// checksums. It must be called before WriteYaml to have them in the metadata.
 func (p *PackageArtifact) WriteExtraMetadata(builddir string) error {
-	emfile := filepath.Join(builddir, p.GetPackage().GetFingerPrint()+ExtraMetadataSuffix+".zstd")
+	emfile := filepath.Join(builddir, p.GetExtraMetadataFileName())
 
 	if p.Metadata == nil {
 		return fmt.Errorf("ExtraMetadata not present")
@@ -328,7 +356,13 @@ func (p *PackageArtifact) WriteExtraMetadata(builddir string) error {
 	}
 	defer dst.Close()
 
-	enc, err := zstd.NewWriter(dst)
+	// The checksums are calculated during the write of the file.
+	hashes, err := tarf_tools.NewFileHashesWriterWithHashes(hashNames(DefaultHashes))
+	if err != nil {
+		return err
+	}
+
+	enc, err := zstd.NewWriter(io.MultiWriter(dst, hashes))
 	if err != nil {
 		return err
 	}
@@ -341,6 +375,12 @@ func (p *PackageArtifact) WriteExtraMetadata(builddir string) error {
 	if err := enc.Close(); err != nil {
 		return err
 	}
+	if err := dst.Close(); err != nil {
+		return err
+	}
+
+	p.ExtraMetadataChecksums = hashes.Checksums()
+
 	return nil
 }
 
@@ -357,7 +397,7 @@ func (a *PackageArtifact) WriteMetadataYaml(dst string) error {
 		return errors.Wrap(err, "While marshalling for PackageArtifact YAML")
 	}
 
-	err = ioutil.WriteFile(dst, data, os.ModePerm)
+	err = os.WriteFile(dst, data, os.ModePerm)
 	if err != nil {
 		return errors.Wrap(err, "While writing PackageArtifact YAML")
 	}
@@ -378,7 +418,7 @@ func (a *PackageArtifact) WriteMetadataJson(dst string) error {
 		return errors.Wrap(err, "While marshalling for PackageArtifact JSON")
 	}
 
-	err = ioutil.WriteFile(dst, data, os.ModePerm)
+	err = os.WriteFile(dst, data, os.ModePerm)
 	if err != nil {
 		return errors.Wrap(err, "While writing PackageArtifact JSON")
 	}
@@ -398,7 +438,11 @@ func (a *PackageArtifact) WriteYaml(dst string) error {
 	a.CachePath = cachePath
 
 	// Update runtime package information
-	if a.CompileSpec != nil && a.CompileSpec.Package != nil {
+	if a.CompileSpec != nil && a.CompileSpec.Package != nil && a.TreePath == "" {
+		// Package created without a tree. The definition is
+		// merged on creating the repository.
+		a.Runtime = a.CompileSpec.Package
+	} else if a.CompileSpec != nil && a.CompileSpec.Package != nil {
 		a.CompileSpec.Package.Path = a.TreePath
 		runtime, err := a.CompileSpec.Package.GetRuntimePackage()
 		if err != nil {
@@ -426,7 +470,7 @@ func (a *PackageArtifact) WriteYaml(dst string) error {
 		return errors.Wrap(err, "While marshalling for PackageArtifact YAML")
 	}
 
-	err = ioutil.WriteFile(dst, data, os.ModePerm)
+	err = os.WriteFile(dst, data, os.ModePerm)
 	if err != nil {
 		return errors.Wrap(err, "While writing PackageArtifact YAML")
 	}

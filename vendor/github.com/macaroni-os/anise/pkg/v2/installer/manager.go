@@ -21,6 +21,7 @@ import (
 	pkg "github.com/macaroni-os/anise/pkg/package"
 	artifact "github.com/macaroni-os/anise/pkg/v2/compiler/types/artifact"
 	repos "github.com/macaroni-os/anise/pkg/v2/repository"
+	solver "github.com/macaroni-os/anise/pkg/v2/solver"
 
 	"github.com/pkg/errors"
 )
@@ -40,6 +41,14 @@ type ArtifactsManager struct {
 	// packages are with a lot of files. Maybe the map
 	// could be created on filesystem in the near future?
 	fileIndex map[string]*pkg.DefaultPackage
+
+	// Versions discarded by the solver on the last install/upgrade.
+	SolverReasons []*solver.SolverReason
+	// Operations of the last install/upgrade/uninstall. Loaded
+	// only if the report is enabled.
+	Operations []*OperationResult
+	// Error of the last install/upgrade/uninstall.
+	lastError error
 }
 
 func NewArtifactsManager(config *cfg.AniseConfig) *ArtifactsManager {
@@ -67,6 +76,12 @@ func (m *ArtifactsManager) DownloadPackage(p *artifact.PackageArtifact, r *repos
 	if c == nil {
 		return errors.New("No client could be generated from repository")
 	}
+
+	return m.downloadPackageWithClient(c, p, msg)
+}
+
+func (m *ArtifactsManager) downloadPackageWithClient(c repos.Client,
+	p *artifact.PackageArtifact, msg string) error {
 
 	err := c.DownloadArtifact(p, msg)
 	if err != nil {
@@ -665,7 +680,7 @@ func (m *ArtifactsManager) buildIndexFiles() {
 		for _, p := range m.Database.World() {
 			files, _ := m.Database.GetPackageFiles(p)
 			for _, f := range files {
-				m.fileIndex[f] = p.(*pkg.DefaultPackage)
+				m.fileIndex[f] = p
 			}
 		}
 	}

@@ -6,13 +6,13 @@ package mask
 
 import (
 	"fmt"
-	"io/ioutil"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 
 	"github.com/macaroni-os/anise/pkg/config"
+	"github.com/macaroni-os/anise/pkg/helpers/userns"
 	. "github.com/macaroni-os/anise/pkg/logger"
 
 	gentoo "github.com/geaaru/pkgs-checker/pkg/gentoo"
@@ -58,9 +58,13 @@ func (m *PackagesMaskManager) LoadAllFiles(enabled bool) error {
 
 			Debug("Parsing Packages Mask Directory", mdir, "...")
 
-			files, err := ioutil.ReadDir(mdir)
+			files, err := os.ReadDir(mdir)
 			if err != nil {
-				Debug("Skip dir", mdir, ":", err.Error())
+				if userns.IsRootless() && os.IsPermission(err) {
+					Warning("Skip dir", mdir, ":", err.Error())
+				} else {
+					Debug("Skip dir", mdir, ":", err.Error())
+				}
 				continue
 			}
 
