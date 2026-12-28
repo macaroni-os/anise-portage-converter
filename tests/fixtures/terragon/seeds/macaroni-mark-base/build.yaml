@@ -1,0 +1,11 @@
+image: scratch
+copy:
+  - package:
+      category: seed
+      name: macaroni-funtoo-stage
+      version: ">=0"
+    source: "/macaroni-terragon"
+    destination: "/"
+steps:
+- anise install virtual-entities/base --force
+package_dir: /layer

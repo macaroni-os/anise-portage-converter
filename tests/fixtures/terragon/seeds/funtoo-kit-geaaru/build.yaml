@@ -1,0 +1,10 @@
+requires:
+- category: "seed"
+  name: "mark-kits"
+  version: ">=0"
+package_dir: /{{ .Values.name }}
+prelude:
+# Running two times git fetch seems fix :scream:
+- >-
+  git fetch --depth 100 &&
+  git checkout {{ ( index .Values.labels "repo_branch" ) }}

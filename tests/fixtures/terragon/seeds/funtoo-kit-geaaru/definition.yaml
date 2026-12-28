@@ -1,0 +1,7 @@
+name: funtoo-kit-geaaru
+version: "0.20260903"
+category: seed
+labels:
+  repo: https://github.com/geaaru/geaaru_overlay.git
+  repo_branch: funtoo
+  repo_hash: 8a740bb96294aa58042be95c178fc98c047f23a9

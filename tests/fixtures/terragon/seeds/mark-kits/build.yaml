@@ -1,0 +1,10 @@
+requires:
+  - name: mark-stage3
+    category: "seed"
+    version: ">=0"
+package_dir: /layer
+prelude:
+# temporary install macaroni-repo-index repo file
+- >-
+  ego sync -j 4 &&
+  ego profile build mark

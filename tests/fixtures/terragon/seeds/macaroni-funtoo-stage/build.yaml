@@ -1,0 +1,7 @@
+image: "alpine"
+package_dir: /layer
+prelude:
+# We need to run entities before base image to set users/groups
+- >-
+  apk add wget bash &&
+  mkdir /macaroni-terragon

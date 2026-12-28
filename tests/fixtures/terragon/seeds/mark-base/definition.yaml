@@ -1,0 +1,6 @@
+name: mark-base
+version: "0.20261226"
+category: seed
+hidden: true
+labels:
+  arch: x86_64

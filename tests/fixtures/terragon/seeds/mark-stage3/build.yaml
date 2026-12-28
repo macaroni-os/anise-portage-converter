@@ -1,0 +1,4 @@
+image: "alpine"
+package_dir: /layer
+prelude:
+- apk --no-cache add ca-certificates tar wget xz rsync curl

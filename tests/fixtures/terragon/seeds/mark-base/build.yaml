@@ -1,0 +1,9 @@
+requires:
+- category: "seed"
+  name: "funtoo-kit-geaaru"
+  version: ">=0"
+prelude:
+# We use now stage3 tarball from mark-stages.
+- >-
+  epro flavor core &&
+  epro mix-in +btrfs
