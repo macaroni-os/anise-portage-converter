@@ -421,7 +421,7 @@ func (pc *PortageConverter) createSolution(pkg, treePath string, stack []string,
 	//      version.
 	if p != nil {
 
-		var originPackage anise_pkg.Package
+		var originPackage *anise_pkg.DefaultPackage
 		for _, anisePkgTree := range p {
 
 			gpTree, err := gentoo.ParsePackageStr(fmt.Sprintf("%s/%s-%s",
@@ -481,7 +481,7 @@ func (pc *PortageConverter) createSolution(pkg, treePath string, stack []string,
 		}
 
 		if originPackage != nil {
-			solution.PackageUpgraded = originPackage.(*anise_pkg.DefaultPackage)
+			solution.PackageUpgraded = originPackage
 
 			if !newVersion && !pc.Override {
 				if !pc.CheckUpdate4Deps || len(stack) > 1 {

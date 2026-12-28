@@ -456,7 +456,7 @@ func syncPackage(p *gentoo.PortageMetaData, task *PortageSyncTask,
 						idx+1, n, p.GetPackageNameWithSlot(),
 						originalPackageVersion,
 						p.GetPVR()))
-					installedPkg = ipkg.(*pkg.DefaultPackage)
+					installedPkg = ipkg
 				}
 			} else if originalPackageVersion == p.GetPVR() {
 				notFound = false
