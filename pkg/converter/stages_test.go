@@ -41,7 +41,11 @@ var _ = Describe("Converter", func() {
 				definition += "requires:\n" + runtime
 			}
 			Expect(os.WriteFile(filepath.Join(dir, "definition.yaml"), []byte(definition), 0644)).To(Succeed())
-			buildFile := "image: busybox\n"
+			// The packages with an image and without requires are not serialized.
+			buildFile := ""
+			if root == input {
+				buildFile = "image: busybox\n"
+			}
 			if build != "" {
 				buildFile += "requires:\n" + build
 			}
